@@ -30,33 +30,38 @@ export const InvitesPage: React.FC = () => {
   const [createdLink, setCreatedLink] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [creatingInvite, setCreatingInvite] = useState(false);
   const [manualToken, setManualToken] = useState('');
 
   const { data: invites = [] } = useQuery({
-    queryKey: ['invitations'],
-    queryFn: () => fetchMyInvitations(user!.id),
+    queryKey: ['invitations', user?.id],
+    queryFn: () => fetchMyInvitations(),
     enabled: Boolean(user),
   });
 
   const { data: requests = [] } = useQuery({
-    queryKey: ['contact-requests'],
+    queryKey: ['contact-requests', user?.id],
     queryFn: () => fetchMyContactRequests(user!.id),
     enabled: Boolean(user),
   });
 
   const createInvite = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user) return;
+    if (!user || creatingInvite) return;
     setError(null);
     setCopied(false);
+    setCreatedLink(null);
+    setCreatingInvite(true);
     try {
-      const res = await createInvitation(user.id, { label, expiresInHours, maxUses: 1 });
+      const res = await createInvitation({ label, expiresInHours, maxUses: 1 });
       const url = `${window.location.origin}/invite/${res.token}`;
       setCreatedLink(url);
       setLabel('');
       queryClient.invalidateQueries({ queryKey: ['invitations'] });
     } catch (err: unknown) {
       setError((err as Error).message || 'Não foi possível gerar convite.');
+    } finally {
+      setCreatingInvite(false);
     }
   };
 
@@ -156,10 +161,11 @@ export const InvitesPage: React.FC = () => {
           </div>
           <button
             type="submit"
-            className="w-full py-2.5 px-4 rounded-lg bg-[#087E8B] hover:bg-[#066974] text-white text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors"
+            disabled={creatingInvite}
+            className="w-full py-2.5 px-4 rounded-lg bg-[#087E8B] hover:bg-[#066974] disabled:opacity-60 text-white text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors"
           >
             <Plus className="w-4 h-4" />
-            Gerar convite privado
+            {creatingInvite ? 'A gerar convite...' : 'Gerar convite privado'}
           </button>
 
           {createdLink && (

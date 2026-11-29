@@ -368,51 +368,116 @@ export async function touchLastSeen(userId: string): Promise<void> {
 // ---------------------------------------------------------------------------
 // Invitations, Mutual Approval & Contacts (TAREFA 3)
 // ---------------------------------------------------------------------------
-export async function fetchMyInvitations(userId: string): Promise<Invitation[]> {
+export async function fetchMyInvitations(): Promise<Invitation[]> {
   const supabase = requireSupabase();
-  const { data, error } = await supabase
+  const { data: userData, error: userError } = await supabase.auth.getUser();
+  if (userError || !userData.user?.id) {
+    throw new Error('Sessão inválida ou expirada. Inicie sessão novamente.');
+  }
+
+  const authenticatedUserId = userData.user.id;
+  const ownerFilter = `inviter_id.eq.${authenticatedUserId},creator_id.eq.${authenticatedUserId}`;
+
+  const primary = await supabase
     .from('invitations')
     .select('id, label, max_uses, uses_count, expires_at, revoked_at, created_at')
-    .eq('creator_id', userId)
+    .or(ownerFilter)
     .order('created_at', { ascending: false });
 
-  if (error) throw new Error(error.message || 'Erro ao carregar convites.');
+  if (!primary.error) {
+    return (primary.data || []).map((inv) => ({
+      id: inv.id,
+      label: inv.label || '',
+      maxUses: inv.max_uses ?? 1,
+      usesCount: inv.uses_count ?? 0,
+      expiresAt: inv.expires_at,
+      revokedAt: inv.revoked_at ?? null,
+      createdAt: inv.created_at || inv.expires_at || new Date().toISOString(),
+    }));
+  }
 
-  return (data || []).map((inv) => ({
-    id: inv.id,
-    label: inv.label || '',
-    maxUses: inv.max_uses,
-    usesCount: inv.uses_count,
-    expiresAt: inv.expires_at,
-    revokedAt: inv.revoked_at,
-    createdAt: inv.created_at,
-  }));
+  if (isMissingColumnError(primary.error)) {
+    const fallback = await supabase
+      .from('invitations')
+      .select('id, label, max_uses, uses_count, expires_at, revoked_at')
+      .or(ownerFilter)
+      .order('expires_at', { ascending: false });
+
+    if (fallback.error) {
+      throw new Error(fallback.error.message || 'Erro ao carregar convites.');
+    }
+
+    return (fallback.data || []).map((inv) => ({
+      id: inv.id,
+      label: inv.label || '',
+      maxUses: inv.max_uses ?? 1,
+      usesCount: inv.uses_count ?? 0,
+      expiresAt: inv.expires_at,
+      revokedAt: inv.revoked_at ?? null,
+      createdAt: inv.expires_at || new Date().toISOString(),
+    }));
+  }
+
+  throw new Error(primary.error.message || 'Erro ao carregar convites.');
 }
 
 export async function createInvitation(
-  userId: string,
   payload: { label?: string; expiresInHours?: number; maxUses?: number },
 ): Promise<Invitation & { token: string }> {
   const supabase = requireSupabase();
+
+  const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+  if (sessionError || !sessionData.session?.access_token) {
+    throw new Error(
+      'Sessão autenticada inexistente ou expirada. Inicie sessão novamente antes de criar um convite.',
+    );
+  }
+
+  const { data: userData, error: userError } = await supabase.auth.getUser();
+  if (userError || !userData.user?.id) {
+    throw new Error('Não foi possível validar o utilizador autenticado. Inicie sessão novamente.');
+  }
+
+  const authenticatedUserId = userData.user.id;
   const token = generateInviteToken();
   const tokenHash = await hashInviteToken(token);
   const hours = Math.min(Math.max(payload.expiresInHours || 48, 1), 168);
   const maxUses = Math.min(Math.max(payload.maxUses || 1, 1), 10);
   const expiresAt = new Date(Date.now() + hours * 3600 * 1000).toISOString();
+  const safeLabel = (payload.label || '').trim().slice(0, 100);
+
+  const insertPayload = {
+    inviter_id: authenticatedUserId,
+    creator_id: authenticatedUserId,
+    token_hash: tokenHash,
+    label: safeLabel,
+    max_uses: maxUses,
+    expires_at: expiresAt,
+  };
+
+  if (import.meta.env?.DEV) {
+    console.info('[TOBE][createInvitation] INSERT payload:', {
+      inviter_id: insertPayload.inviter_id,
+      creator_id: insertPayload.creator_id,
+      label: insertPayload.label,
+      max_uses: insertPayload.max_uses,
+      expires_at: insertPayload.expires_at,
+      hasTokenHash: Boolean(insertPayload.token_hash),
+    });
+  }
 
   const { data, error } = await supabase
     .from('invitations')
-    .insert({
-      creator_id: userId,
-      token_hash: tokenHash,
-      label: (payload.label || '').trim().slice(0, 100),
-      max_uses: maxUses,
-      expires_at: expiresAt,
-    })
-    .select('id, label, max_uses, uses_count, expires_at, revoked_at, created_at')
+    .insert(insertPayload)
+    .select('id, label, max_uses, uses_count, expires_at, revoked_at')
     .single();
 
   if (error || !data) {
+    if (error?.code === '42501') {
+      throw new Error(
+        'Permissão recusada pela política de segurança (RLS) ao criar convite. Confirme a sessão ativa e tente novamente.',
+      );
+    }
     throw new Error(error?.message || 'Não foi possível criar o convite.');
   }
 
@@ -420,11 +485,11 @@ export async function createInvitation(
     id: data.id,
     token,
     label: data.label || '',
-    maxUses: data.max_uses,
-    usesCount: data.uses_count,
+    maxUses: data.max_uses ?? maxUses,
+    usesCount: data.uses_count ?? 0,
     expiresAt: data.expires_at,
-    revokedAt: data.revoked_at,
-    createdAt: data.created_at,
+    revokedAt: data.revoked_at ?? null,
+    createdAt: new Date().toISOString(),
   };
 }
 

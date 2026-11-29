@@ -134,3 +134,26 @@ test('Frontend src never performs INSERT or UPSERT on profiles (handled by DB tr
     );
   }
 });
+
+test('createInvitation verifies session and auth.getUser() and sets inviter_id/creator_id from user.id without logging tokens', () => {
+  const dataSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/services/supabaseData.ts'),
+    'utf8',
+  );
+  const fnStart = dataSrc.indexOf('export async function createInvitation');
+  assert.ok(fnStart >= 0, 'createInvitation must exist in supabaseData.ts');
+  const fnEnd = dataSrc.indexOf('export async function revokeInvitation', fnStart);
+  const fnBody = dataSrc.slice(fnStart, fnEnd > fnStart ? fnEnd : undefined);
+
+  assert.match(fnBody, /supabase\.auth\.getSession\(\)/);
+  assert.match(fnBody, /supabase\.auth\.getUser\(\)/);
+  assert.match(fnBody, /inviter_id:\s*authenticatedUserId/);
+  assert.match(fnBody, /creator_id:\s*authenticatedUserId/);
+  assert.match(fnBody, /import\.meta\.env\?\.DEV/);
+  assert.equal(/console\.\w+\([^)]*\btoken\b/.test(fnBody), false, 'Must not log raw token');
+  assert.equal(
+    /console\.\w+\([^)]*token_hash:\s*insertPayload\.token_hash/.test(fnBody),
+    false,
+    'Must not log token_hash value',
+  );
+});
