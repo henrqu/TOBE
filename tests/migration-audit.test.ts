@@ -190,3 +190,87 @@ test('Prepared PostgreSQL test suite covers all 14 required scenarios inside ROL
     );
   }
 });
+
+test('Migration 0010_fix_get_invitation_preview.sql is secure, idempotent, read-only, and frontend-compatible', () => {
+  const fixPath = path.resolve(
+    process.cwd(),
+    'supabase/migrations/0010_fix_get_invitation_preview.sql',
+  );
+  const fixSql = fs.readFileSync(fixPath, 'utf8');
+
+  // Signature and return columns match getInvitationPreview in src/services/supabaseData.ts
+  assert.match(
+    fixSql,
+    /CREATE OR REPLACE FUNCTION public\.get_invitation_preview\(p_token_hash TEXT\)/,
+  );
+  assert.match(supabaseDataTs, /rpc\('get_invitation_preview',\s*\{\s*p_token_hash:/);
+
+  for (const col of [
+    'invitation_id UUID',
+    'label TEXT',
+    'expires_at TIMESTAMPTZ',
+    'inviter_full_name TEXT',
+    'inviter_username TEXT',
+    'inviter_avatar_url TEXT',
+  ]) {
+    assert.match(fixSql, new RegExp(col));
+  }
+
+  // Security Definer, pinned search_path, strict permissions, and PostgREST cache reload
+  assert.match(fixSql, /\bSTABLE\b/);
+  assert.match(fixSql, /\bSECURITY DEFINER\b/);
+  assert.match(fixSql, /SET search_path = pg_catalog, public\b/);
+  assert.match(
+    fixSql,
+    /REVOKE ALL ON FUNCTION public\.get_invitation_preview\(TEXT\) FROM PUBLIC, anon, authenticated;/,
+  );
+  assert.match(
+    fixSql,
+    /GRANT EXECUTE ON FUNCTION public\.get_invitation_preview\(TEXT\) TO authenticated;/,
+  );
+  assert.match(fixSql, /NOTIFY pgrst, 'reload schema';/);
+
+  // Validates auth, SHA-256 hash, expiry, revocation, uses_count, blocks, and contacts
+  assert.match(fixSql, /auth\.uid\(\)/);
+  assert.match(fixSql, /\^\[a-f0-9\]\{64\}\$/);
+  assert.match(fixSql, /revoked_at/);
+  assert.match(fixSql, /expires_at/);
+  assert.match(fixSql, /uses_count/);
+  assert.match(fixSql, /max_uses/);
+  assert.match(fixSql, /COALESCE\([\s\S]*?creator_id[\s\S]*?inviter_id/);
+
+  // Read-only preview: never auto-accepts, never modifies data, never alters unrelated RLS/tables
+  assert.doesNotMatch(fixSql, /\b(INSERT INTO|UPDATE public\.|DELETE FROM)\b/i);
+  assert.doesNotMatch(fixSql, /\b(CREATE POLICY|DROP POLICY|ALTER TABLE)\b/i);
+
+  // Does not expose private creator fields
+  for (const privateField of [
+    'is_platform_admin',
+    'identity_public_key',
+    'last_seen_at',
+    'p\\.bio',
+    'email',
+  ]) {
+    assert.doesNotMatch(fixSql, new RegExp(privateField));
+  }
+});
+
+test('Mutual-approval RPCs accept_invitation_recipient and confirm_invitation_initiator match frontend invocations', () => {
+  assert.match(
+    supabaseDataTs,
+    /rpc\('accept_invitation_recipient',\s*\{\s*p_token_hash:\s*tokenHash,\s*p_decision:\s*decision,?\s*\}/,
+  );
+  assert.match(
+    supabaseDataTs,
+    /rpc\('confirm_invitation_initiator',\s*\{\s*p_request_id:\s*requestId,\s*p_approve:\s*approve,?\s*\}/,
+  );
+
+  assert.match(
+    migrationSql,
+    /CREATE OR REPLACE FUNCTION public\.accept_invitation_recipient\(p_token_hash TEXT, p_decision TEXT DEFAULT 'accept'\)\s*RETURNS UUID/,
+  );
+  assert.match(
+    migrationSql,
+    /CREATE OR REPLACE FUNCTION public\.confirm_invitation_initiator\(p_request_id UUID, p_approve BOOLEAN\)\s*RETURNS TEXT/,
+  );
+});
