@@ -196,76 +196,46 @@ function mapProfile(authUser: User, row: DbProfileRow): UserProfile {
 const PROFILE_SELECT_COLUMNS =
   'id, username, full_name, avatar_url, bio, status_text, identity_public_key, is_platform_admin, is_suspended, last_seen_at, created_at';
 
+const PROFILE_FETCH_RETRIES = 4;
+const PROFILE_FETCH_RETRY_DELAY_MS = 200;
+
+async function waitMs(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export async function fetchMyProfile(authUser: User): Promise<UserProfile> {
   const supabase = requireSupabase();
-  const { data, error } = await supabase
-    .from('profiles')
-    .select(PROFILE_SELECT_COLUMNS)
-    .eq('id', authUser.id)
-    .maybeSingle();
-
-  if (error) {
-    throw new Error(error.message || 'Erro ao carregar perfil.');
+  if (!authUser?.id) {
+    throw new Error('Identificador de utilizador inválido.');
   }
 
-  let row = data as DbProfileRow | null;
+  let row: DbProfileRow | null = null;
+
+  for (let attempt = 0; attempt < PROFILE_FETCH_RETRIES; attempt += 1) {
+    const { data, error } = await supabase
+      .from('profiles')
+      .select(PROFILE_SELECT_COLUMNS)
+      .eq('id', authUser.id)
+      .maybeSingle();
+
+    if (error) {
+      throw new Error(error.message || 'Erro ao carregar perfil.');
+    }
+
+    if (data) {
+      row = data as DbProfileRow;
+      break;
+    }
+
+    if (attempt < PROFILE_FETCH_RETRIES - 1) {
+      await waitMs(PROFILE_FETCH_RETRY_DELAY_MS * (attempt + 1));
+    }
+  }
 
   if (!row) {
-    const meta = (authUser.user_metadata || {}) as Record<string, unknown>;
-    const candidateUsername = normalizeUsername(
-      typeof meta.username === 'string' ? meta.username : authUser.email?.split('@')[0] || 'user',
-      authUser.id,
+    throw new Error(
+      'Perfil não encontrado em public.profiles para este utilizador. Confirme que o trigger de criação automática de perfil está ativo no Supabase.',
     );
-    const candidateName =
-      typeof meta.full_name === 'string' && meta.full_name.trim()
-        ? meta.full_name.trim().slice(0, 80)
-        : candidateUsername;
-
-    const { data: inserted, error: insertError } = await supabase
-      .from('profiles')
-      .insert({
-        id: authUser.id,
-        username: candidateUsername,
-        full_name: candidateName,
-      })
-      .select(PROFILE_SELECT_COLUMNS)
-      .single();
-
-    if (insertError && insertError.code === '23505') {
-      // Either the auth trigger created the profile concurrently, or username collided.
-      const { data: existingAfterRace } = await supabase
-        .from('profiles')
-        .select(PROFILE_SELECT_COLUMNS)
-        .eq('id', authUser.id)
-        .maybeSingle();
-
-      if (existingAfterRace) {
-        row = existingAfterRace as DbProfileRow;
-      } else {
-        const fallbackUsername = `${candidateUsername.slice(0, 21)}_${authUser.id.replace(/-/g, '').slice(0, 8)}`.slice(
-          0,
-          30,
-        );
-        const { data: retried, error: retryError } = await supabase
-          .from('profiles')
-          .insert({
-            id: authUser.id,
-            username: fallbackUsername,
-            full_name: candidateName,
-          })
-          .select(PROFILE_SELECT_COLUMNS)
-          .single();
-
-        if (retryError || !retried) {
-          throw new Error(retryError?.message || 'Não foi possível criar o perfil do utilizador.');
-        }
-        row = retried as DbProfileRow;
-      }
-    } else if (insertError || !inserted) {
-      throw new Error(insertError?.message || 'Não foi possível criar o perfil do utilizador.');
-    } else {
-      row = inserted as DbProfileRow;
-    }
   }
 
   if (row.is_suspended) {

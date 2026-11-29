@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import type { Session } from '@supabase/supabase-js';
+import type { Session, User } from '@supabase/supabase-js';
 import { ensureDeviceKeyPair } from '../services/e2ee';
 import {
   getSupabaseClient,
@@ -122,7 +122,12 @@ export function mapAuthError(err: unknown): Error {
   }
   if (lower.includes('database error saving new user')) {
     return new Error(
-      'Erro na base de dados ao criar o perfil do utilizador. Confirme que a migração SQL (tabela public.profiles e trigger on_auth_user_created) foi executada no Supabase.',
+      'Erro na base de dados ao criar o perfil do utilizador. Confirme que a tabela public.profiles e o trigger de criação automática em auth.users estão ativos no Supabase.',
+    );
+  }
+  if (lower.includes('profiles_id_fkey') || lower.includes('foreign key constraint')) {
+    return new Error(
+      'A sessão atual não corresponde a um utilizador válido em auth.users. Termine sessão e volte a entrar.',
     );
   }
   if (
@@ -239,21 +244,25 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   const hydrateFromSession = useCallback(
-    async (session: Session | null, options?: { forceRefresh?: boolean }) => {
-      if (!session?.user) {
+    async (
+      session: Session | null,
+      options?: { authUser?: User; forceRefresh?: boolean },
+    ) => {
+      const targetUser = options?.authUser ?? session?.user;
+      if (!session || !targetUser?.id) {
         setTokenState(null);
         setUser(null);
         return null;
       }
 
-      const key = `${session.user.id}:${session.access_token.slice(-16)}`;
+      const key = `${targetUser.id}:${session.access_token.slice(-16)}`;
       if (!options?.forceRefresh && inflightHydrationRef.current?.key === key) {
         return inflightHydrationRef.current.promise;
       }
 
       const promise = (async () => {
         setTokenState(session.access_token);
-        const profile = await fetchMyProfile(session.user);
+        const profile = await fetchMyProfile(targetUser);
         setUser(profile);
         setAuthError(null);
         await syncE2EEKey(profile);
@@ -297,8 +306,36 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           return;
         }
         if (data.session) {
+          // Validate cached session against Supabase Auth so deleted/invalidated accounts do not linger locally.
+          const { data: userData, error: userError } = await supabase.auth.getUser();
+          if (!mounted) return;
+
+          if (userError || !userData.user?.id) {
+            const errStatus = (userError as { status?: number } | null)?.status;
+            const errMsg = (userError?.message || '').toLowerCase();
+            const isInvalidSession =
+              errStatus === 401 ||
+              errStatus === 403 ||
+              errStatus === 404 ||
+              errMsg.includes('user from sub claim') ||
+              errMsg.includes('invalid jwt') ||
+              errMsg.includes('session') ||
+              errMsg.includes('not found');
+
+            if (isInvalidSession || !userError) {
+              await supabase.auth.signOut({ scope: 'local' }).catch(() => null);
+              if (mounted) {
+                setTokenState(null);
+                setUser(null);
+              }
+              return;
+            }
+          }
+
           try {
-            await hydrateFromSession(data.session);
+            await hydrateFromSession(data.session, {
+              authUser: userData.user ?? data.session.user,
+            });
           } catch (err) {
             if (mounted) {
               setTokenState(null);
@@ -348,8 +385,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const refreshProfile = useCallback(async () => {
     const supabase = getSupabaseClient();
     if (!supabase) return;
-    const { data } = await supabase.auth.getUser();
-    if (!data.user) return;
+    const { data, error } = await supabase.auth.getUser();
+    if (error || !data.user?.id) return;
     const profile = await fetchMyProfile(data.user);
     setUser(profile);
     await syncE2EEKey(profile);
@@ -368,11 +405,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         email: cleanEmail,
         password,
       });
-      if (error || !data.session) {
+      if (error || !data.session || !data.user?.id) {
         throw mapAuthError(error || new Error('Não foi possível iniciar sessão.'));
       }
       try {
-        await hydrateFromSession(data.session);
+        await hydrateFromSession(data.session, { authUser: data.user });
       } catch (err) {
         throw mapAuthError(err);
       }
@@ -423,11 +460,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         throw mapAuthError(error);
       }
 
+      if (!data.user?.id) {
+        throw new Error('Não foi possível obter o identificador do utilizador após o registo.');
+      }
+
       // When email confirmation is enabled and the email is already registered,
       // Supabase returns user with identities: [] and session: null instead of an error.
       if (
         !data.session &&
-        data.user &&
         Array.isArray(data.user.identities) &&
         data.user.identities.length === 0
       ) {
@@ -443,12 +483,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         };
       }
 
-      if (payload.avatarDataUrl && data.user) {
-        await uploadMyAvatar(data.user.id, payload.avatarDataUrl).catch(() => null);
+      // Always reference the authenticated user ID returned by supabase.auth.signUp().
+      const signedUpUserId = data.user.id;
+
+      if (payload.avatarDataUrl) {
+        await uploadMyAvatar(signedUpUserId, payload.avatarDataUrl).catch(() => null);
       }
 
       try {
-        await hydrateFromSession(data.session, { forceRefresh: Boolean(payload.avatarDataUrl) });
+        await hydrateFromSession(data.session, {
+          authUser: data.user,
+          forceRefresh: Boolean(payload.avatarDataUrl),
+        });
       } catch (err) {
         throw mapAuthError(err);
       }

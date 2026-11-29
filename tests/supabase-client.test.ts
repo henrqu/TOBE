@@ -108,11 +108,29 @@ test('Auth hook uses Supabase Auth SDK directly and maps errors clearly in Portu
   assert.match(mapAuthError(new Error('User already registered')).message, /já está registado/);
   assert.match(
     mapAuthError(new Error('Database error saving new user')).message,
-    /public\.profiles.*on_auth_user_created/,
+    /public\.profiles.*auth\.users/,
+  );
+  assert.match(
+    mapAuthError(
+      new Error('insert or update on table "profiles" violates foreign key constraint "profiles_id_fkey"'),
+    ).message,
+    /auth\.users/,
   );
   assert.match(
     mapAuthError(new Error("Could not find the table 'public.profiles' in the schema cache")).message,
     /tabela public\.profiles ainda não existe/,
   );
   assert.match(mapAuthError({ message: 'Not Found', status: 404 }).message, /404/);
+});
+
+test('Frontend src never performs INSERT or UPSERT on profiles (handled by DB trigger)', () => {
+  const srcFiles = walkFiles(path.resolve(process.cwd(), 'src'));
+  for (const file of srcFiles) {
+    const content = fs.readFileSync(file, 'utf8');
+    assert.equal(
+      /\.from\(\s*['"]profiles['"]\s*\)\s*\.\s*(insert|upsert)\s*\(/.test(content),
+      false,
+      `Forbidden profiles insert/upsert found in ${file}`,
+    );
+  }
 });
