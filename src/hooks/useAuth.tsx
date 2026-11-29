@@ -1,8 +1,12 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import type { Session } from '@supabase/supabase-js';
 import { ensureDeviceKeyPair } from '../services/e2ee';
-import { getSupabaseClient, isSupabaseConfigured } from '../services/supabaseClient';
+import {
+  getSupabaseClient,
+  isSupabaseConfigured,
+  supabaseConfigError,
+} from '../services/supabaseClient';
 import {
   fetchMyProfile,
   requireSupabase,
@@ -16,6 +20,9 @@ interface AuthContextValue {
   user: UserProfile | null;
   token: string | null;
   config: AppConfigStatus;
+  configError: string | null;
+  authError: string | null;
+  clearAuthError: () => void;
   isLoading: boolean;
   isPasswordRecovery: boolean;
   clearPasswordRecovery: () => void;
@@ -50,23 +57,107 @@ function applyThemeToDocument(mode: 'light' | 'dark' | 'system') {
   }
 }
 
-function mapAuthError(err: unknown): Error {
-  const message = err instanceof Error ? err.message : String(err || 'Erro de autenticação.');
-  const lower = message.toLowerCase();
-  if (lower.includes('invalid login credentials')) {
+export function mapAuthError(err: unknown): Error {
+  const rawMessage =
+    err && typeof err === 'object' && 'message' in err
+      ? String((err as { message?: unknown }).message || '')
+      : String(err || '');
+  const rawCode =
+    err && typeof err === 'object' && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  const status =
+    err && typeof err === 'object' && 'status' in err
+      ? Number((err as { status?: unknown }).status)
+      : undefined;
+
+  const message = rawMessage.trim() || 'Erro de autenticação.';
+  const lower = `${message} ${rawCode}`.toLowerCase();
+
+  if (lower.includes('invalid login credentials') || lower.includes('invalid_credentials')) {
     return new Error('Email ou palavra-passe inválidos.');
   }
-  if (lower.includes('email not confirmed')) {
-    return new Error('Email ainda não confirmado. Verifique a sua caixa de correio ou reenvie a confirmação.');
+  if (lower.includes('email not confirmed') || lower.includes('email_not_confirmed')) {
+    return new Error(
+      'Email ainda não confirmado. Verifique a sua caixa de correio ou reenvie o link de confirmação.',
+    );
   }
-  if (lower.includes('user already registered')) {
-    return new Error('Este endereço de email já está registado.');
+  if (
+    lower.includes('user already registered') ||
+    lower.includes('already been registered') ||
+    lower.includes('email_exists')
+  ) {
+    return new Error(
+      'Este endereço de email já está registado. Tente iniciar sessão ou recuperar a palavra-passe.',
+    );
+  }
+  if (lower.includes('signup_disabled') || lower.includes('signups not allowed')) {
+    return new Error('O registo de novas contas está desativado nas definições do Supabase Auth.');
+  }
+  if (
+    lower.includes('over_email_send_rate_limit') ||
+    lower.includes('email rate limit') ||
+    lower.includes('rate limit') ||
+    status === 429
+  ) {
+    return new Error(
+      'Foram efetuadas demasiadas tentativas num curto período. Aguarde alguns minutos e tente novamente.',
+    );
+  }
+  if (lower.includes('weak_password') || lower.includes('password should be at least')) {
+    return new Error('A palavra-passe é demasiado fraca. Utilize pelo menos 8 caracteres.');
+  }
+  if (lower.includes('same_password') || lower.includes('new password should be different')) {
+    return new Error('A nova palavra-passe deve ser diferente da palavra-passe atual.');
+  }
+  if (
+    lower.includes('otp_expired') ||
+    lower.includes('token has expired') ||
+    lower.includes('email link is invalid or has expired') ||
+    lower.includes('invalid flow state')
+  ) {
+    return new Error(
+      'O link de confirmação ou recuperação expirou ou já foi utilizado. Solicite um novo link.',
+    );
+  }
+  if (lower.includes('database error saving new user')) {
+    return new Error(
+      'Erro na base de dados ao criar o perfil do utilizador. Confirme que a migração SQL (tabela public.profiles e trigger on_auth_user_created) foi executada no Supabase.',
+    );
+  }
+  if (
+    lower.includes('could not find the table') ||
+    lower.includes('pgrst205') ||
+    lower.includes('42p01') ||
+    (lower.includes('relation') && lower.includes('profiles') && lower.includes('does not exist'))
+  ) {
+    return new Error(
+      'A tabela public.profiles ainda não existe no Supabase. Execute a migração SQL no Supabase SQL Editor antes de autenticar utilizadores.',
+    );
+  }
+  if (status === 404 || lower.includes('404') || lower.includes('not found')) {
+    return new Error(
+      'Serviço de autenticação não encontrado (404). Verifique se VITE_SUPABASE_URL aponta para o projeto Supabase correto e faça redeploy.',
+    );
+  }
+  if (
+    lower.includes('failed to fetch') ||
+    lower.includes('networkerror') ||
+    lower.includes('load failed') ||
+    lower.includes('fetch')
+  ) {
+    return new Error(
+      'Não foi possível contactar o servidor Supabase. Verifique a sua ligação à internet e o valor de VITE_SUPABASE_URL.',
+    );
   }
   if (lower.includes('profiles_username_format')) {
     return new Error('O nome de utilizador deve ter entre 3 e 30 caracteres (a-z, 0-9, _).');
   }
   if (lower.includes('duplicate key') && lower.includes('username')) {
     return new Error('Este nome de utilizador já está a ser utilizado.');
+  }
+  if (lower.includes('user_banned') || lower.includes('conta encontra-se suspensa')) {
+    return new Error('Esta conta encontra-se suspensa.');
   }
   return new Error(message);
 }
@@ -80,13 +171,51 @@ const APP_CONFIG_STATUS: AppConfigStatus = {
   webPushConfigured: false,
 };
 
+function readUrlAuthState(): { errorMessage: string | null; isRecoveryLink: boolean } {
+  if (typeof window === 'undefined') {
+    return { errorMessage: null, isRecoveryLink: false };
+  }
+
+  const searchParams = new URLSearchParams(window.location.search);
+  const hashRaw = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : '';
+  const hashParams = new URLSearchParams(hashRaw);
+
+  const errDesc =
+    searchParams.get('error_description') ||
+    hashParams.get('error_description') ||
+    searchParams.get('error') ||
+    hashParams.get('error');
+
+  const type = searchParams.get('type') || hashParams.get('type') || searchParams.get('mode');
+  const isRecoveryLink = type === 'recovery' || type === 'reset';
+
+  if (errDesc) {
+    // Clean stale error parameters so page reloads do not show an old error again.
+    searchParams.delete('error');
+    searchParams.delete('error_code');
+    searchParams.delete('error_description');
+    const cleanSearch = searchParams.toString();
+    const nextUrl = `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ''}`;
+    window.history.replaceState(null, '', nextUrl);
+    return { errorMessage: mapAuthError(errDesc).message, isRecoveryLink };
+  }
+
+  return { errorMessage: null, isRecoveryLink };
+}
+
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const queryClient = useQueryClient();
   const [user, setUser] = useState<UserProfile | null>(null);
   const [token, setTokenState] = useState<string | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isPasswordRecovery, setIsPasswordRecovery] = useState(false);
   const [themeMode, setThemeModeState] = useState<'light' | 'dark' | 'system'>('light');
+
+  const inflightHydrationRef = useRef<{
+    key: string;
+    promise: Promise<UserProfile>;
+  } | null>(null);
 
   useEffect(() => {
     applyThemeToDocument(themeMode);
@@ -110,22 +239,47 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   const hydrateFromSession = useCallback(
-    async (session: Session | null) => {
+    async (session: Session | null, options?: { forceRefresh?: boolean }) => {
       if (!session?.user) {
         setTokenState(null);
         setUser(null);
-        return;
+        return null;
       }
-      setTokenState(session.access_token);
-      const profile = await fetchMyProfile(session.user);
-      setUser(profile);
-      await syncE2EEKey(profile);
-      touchLastSeen(profile.id).catch(() => null);
+
+      const key = `${session.user.id}:${session.access_token.slice(-16)}`;
+      if (!options?.forceRefresh && inflightHydrationRef.current?.key === key) {
+        return inflightHydrationRef.current.promise;
+      }
+
+      const promise = (async () => {
+        setTokenState(session.access_token);
+        const profile = await fetchMyProfile(session.user);
+        setUser(profile);
+        setAuthError(null);
+        await syncE2EEKey(profile);
+        touchLastSeen(profile.id).catch(() => null);
+        return profile;
+      })().finally(() => {
+        if (inflightHydrationRef.current?.key === key) {
+          inflightHydrationRef.current = null;
+        }
+      });
+
+      inflightHydrationRef.current = { key, promise };
+      return promise;
     },
     [syncE2EEKey],
   );
 
   useEffect(() => {
+    const { errorMessage, isRecoveryLink } = readUrlAuthState();
+    if (errorMessage) {
+      setAuthError(errorMessage);
+    }
+    if (isRecoveryLink) {
+      setIsPasswordRecovery(true);
+    }
+
     const supabase = getSupabaseClient();
     if (!supabase) {
       setIsLoading(false);
@@ -136,17 +290,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     supabase.auth
       .getSession()
-      .then(async ({ data }) => {
+      .then(async ({ data, error }) => {
         if (!mounted) return;
+        if (error) {
+          setAuthError(mapAuthError(error).message);
+          return;
+        }
         if (data.session) {
           try {
             await hydrateFromSession(data.session);
-          } catch {
+          } catch (err) {
             if (mounted) {
               setTokenState(null);
               setUser(null);
+              setAuthError(mapAuthError(err).message);
             }
           }
+        }
+      })
+      .catch((err) => {
+        if (mounted) {
+          setAuthError(mapAuthError(err).message);
         }
       })
       .finally(() => {
@@ -165,7 +329,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return;
       }
       if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
-        hydrateFromSession(session).catch(() => null);
+        hydrateFromSession(session).catch((err) => {
+          if (mounted) {
+            setTokenState(null);
+            setUser(null);
+            setAuthError(mapAuthError(err).message);
+          }
+        });
       }
     });
 
@@ -187,9 +357,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const login = useCallback(
     async (email: string, password: string) => {
+      setAuthError(null);
       const supabase = requireSupabase();
+      const cleanEmail = email.trim().toLowerCase();
+      if (!cleanEmail || !password) {
+        throw new Error('Indique o email e a palavra-passe.');
+      }
+
       const { data, error } = await supabase.auth.signInWithPassword({
-        email: email.trim().toLowerCase(),
+        email: cleanEmail,
         password,
       });
       if (error || !data.session) {
@@ -212,6 +388,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       password: string;
       avatarDataUrl?: string;
     }) => {
+      setAuthError(null);
       const supabase = requireSupabase();
       const cleanFullName = payload.fullName.trim();
       const cleanUsername = payload.username.trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
@@ -220,8 +397,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (cleanUsername.length < 3 || cleanUsername.length > 30) {
         throw new Error('O nome de utilizador deve ter entre 3 e 30 caracteres (a-z, 0-9, _).');
       }
-      if (cleanFullName.length < 1) {
-        throw new Error('Indique o seu nome completo.');
+      if (cleanFullName.length < 1 || cleanFullName.length > 80) {
+        throw new Error('Indique o seu nome completo (até 80 caracteres).');
+      }
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        throw new Error('Indique um endereço de email válido.');
+      }
+      if (payload.password.length < 8) {
+        throw new Error('A palavra-passe deve ter pelo menos 8 caracteres.');
       }
 
       const { data, error } = await supabase.auth.signUp({
@@ -240,6 +423,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         throw mapAuthError(error);
       }
 
+      // When email confirmation is enabled and the email is already registered,
+      // Supabase returns user with identities: [] and session: null instead of an error.
+      if (
+        !data.session &&
+        data.user &&
+        Array.isArray(data.user.identities) &&
+        data.user.identities.length === 0
+      ) {
+        throw new Error(
+          'Este endereço de email já está registado. Tente iniciar sessão ou recuperar a palavra-passe.',
+        );
+      }
+
       if (!data.session) {
         return {
           emailConfirmationRequired: true,
@@ -251,7 +447,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         await uploadMyAvatar(data.user.id, payload.avatarDataUrl).catch(() => null);
       }
 
-      await hydrateFromSession(data.session);
+      try {
+        await hydrateFromSession(data.session, { forceRefresh: Boolean(payload.avatarDataUrl) });
+      } catch (err) {
+        throw mapAuthError(err);
+      }
+
       return {
         emailConfirmationRequired: false,
         verificationNotice: 'Conta criada com sucesso.',
@@ -261,10 +462,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   );
 
   const resendConfirmationEmail = useCallback(async (email: string) => {
+    setAuthError(null);
     const supabase = requireSupabase();
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail) {
+      throw new Error('Indique o endereço de email para reenviar a confirmação.');
+    }
     const { error } = await supabase.auth.resend({
       type: 'signup',
-      email: email.trim().toLowerCase(),
+      email: cleanEmail,
       options: {
         emailRedirectTo: `${window.location.origin}/`,
       },
@@ -273,15 +479,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   const sendPasswordReset = useCallback(async (email: string) => {
+    setAuthError(null);
     const supabase = requireSupabase();
-    const { error } = await supabase.auth.resetPasswordForEmail(email.trim().toLowerCase(), {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail) {
+      throw new Error('Indique o seu endereço de email.');
+    }
+    const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
       redirectTo: `${window.location.origin}/?mode=reset`,
     });
     if (error) throw mapAuthError(error);
   }, []);
 
   const updatePassword = useCallback(async (newPassword: string) => {
+    setAuthError(null);
     const supabase = requireSupabase();
+    if (newPassword.length < 8) {
+      throw new Error('A nova palavra-passe deve ter pelo menos 8 caracteres.');
+    }
     const { error } = await supabase.auth.updateUser({ password: newPassword });
     if (error) throw mapAuthError(error);
     setIsPasswordRecovery(false);
@@ -294,6 +509,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
     setTokenState(null);
     setUser(null);
+    setAuthError(null);
     setIsPasswordRecovery(false);
     queryClient.clear();
   }, [queryClient]);
@@ -306,12 +522,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setIsPasswordRecovery(false);
   }, []);
 
+  const clearAuthError = useCallback(() => {
+    setAuthError(null);
+  }, []);
+
   return (
     <AuthContext.Provider
       value={{
         user,
         token,
         config: APP_CONFIG_STATUS,
+        configError: supabaseConfigError,
+        authError,
+        clearAuthError,
         isLoading,
         isPasswordRecovery,
         clearPasswordRecovery,

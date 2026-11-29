@@ -1,5 +1,5 @@
 import React from 'react';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { BrowserRouter, Navigate, Route, Routes, useSearchParams } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { AppShell } from './components/layout/AppShell';
 import { AuthProvider, useAuth } from './hooks/useAuth';
@@ -69,6 +69,7 @@ const PrivateWorkspace: React.FC = () => {
 
 const PublicGate: React.FC = () => {
   const { user, isLoading, isPasswordRecovery } = useAuth();
+  const [searchParams] = useSearchParams();
   if (isLoading) {
     return (
       <div className="min-h-dvh flex items-center justify-center bg-white dark:bg-[#101C1E] text-sm text-[#748486]">
@@ -77,7 +78,12 @@ const PublicGate: React.FC = () => {
     );
   }
   if (user && !isPasswordRecovery) {
-    return <Navigate to="/app" replace />;
+    const rawRedirect = searchParams.get('redirect');
+    const target =
+      rawRedirect && rawRedirect.startsWith('/') && !rawRedirect.startsWith('//')
+        ? rawRedirect
+        : '/app';
+    return <Navigate to={target} replace />;
   }
   return <AuthPage />;
 };

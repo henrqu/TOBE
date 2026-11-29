@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import { mapAuthError } from '../src/hooks/useAuth.tsx';
+import { isValidSupabaseUrl } from '../src/services/supabaseClient.ts';
 import {
   generateInviteToken,
   hashInviteToken,
@@ -65,4 +67,52 @@ test('Vercel SPA fallback configuration exists for deep links', () => {
     vercelCfg.rewrites?.some((r) => r.source === '/(.*)' && r.destination === '/index.html'),
     'vercel.json must rewrite SPA routes to /index.html',
   );
+});
+
+test('Supabase URL validation and Auth persistence configuration', () => {
+  assert.equal(isValidSupabaseUrl('https://xyzcompany.supabase.co'), true);
+  assert.equal(isValidSupabaseUrl('http://127.0.0.1:54321'), true);
+  assert.equal(isValidSupabaseUrl('ftp://invalid.example.com'), false);
+  assert.equal(isValidSupabaseUrl('not-a-url'), false);
+  assert.equal(isValidSupabaseUrl(undefined), false);
+
+  const clientSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/services/supabaseClient.ts'),
+    'utf8',
+  );
+  assert.match(clientSrc, /persistSession:\s*true/);
+  assert.match(clientSrc, /autoRefreshToken:\s*true/);
+  assert.match(clientSrc, /detectSessionInUrl:\s*true/);
+});
+
+test('Auth hook uses Supabase Auth SDK directly and maps errors clearly in Portuguese', () => {
+  const authHookSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/hooks/useAuth.tsx'),
+    'utf8',
+  );
+  for (const method of [
+    'signUp',
+    'signInWithPassword',
+    'signOut',
+    'resetPasswordForEmail',
+    'updateUser',
+    'getSession',
+    'onAuthStateChange',
+  ]) {
+    const pattern = new RegExp(`supabase\\.auth\\s*\\.\\s*${method}\\b`);
+    assert.match(authHookSrc, pattern, `Expected supabase.auth.${method} in src/hooks/useAuth.tsx`);
+  }
+
+  assert.match(mapAuthError(new Error('Invalid login credentials')).message, /Email ou palavra-passe inválidos/);
+  assert.match(mapAuthError(new Error('Email not confirmed')).message, /Email ainda não confirmado/);
+  assert.match(mapAuthError(new Error('User already registered')).message, /já está registado/);
+  assert.match(
+    mapAuthError(new Error('Database error saving new user')).message,
+    /public\.profiles.*on_auth_user_created/,
+  );
+  assert.match(
+    mapAuthError(new Error("Could not find the table 'public.profiles' in the schema cache")).message,
+    /tabela public\.profiles ainda não existe/,
+  );
+  assert.match(mapAuthError({ message: 'Not Found', status: 404 }).message, /404/);
 });

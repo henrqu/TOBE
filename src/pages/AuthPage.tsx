@@ -14,10 +14,17 @@ export const AuthPage: React.FC = () => {
     isPasswordRecovery,
     clearPasswordRecovery,
     config,
+    configError,
+    authError,
+    clearAuthError,
   } = useAuth();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const redirectTarget = searchParams.get('redirect') || '/app';
+  const rawRedirect = searchParams.get('redirect');
+  const redirectTarget =
+    rawRedirect && rawRedirect.startsWith('/') && !rawRedirect.startsWith('//')
+      ? rawRedirect
+      : '/app';
 
   const initialMode =
     isPasswordRecovery || searchParams.get('mode') === 'reset'
@@ -38,6 +45,8 @@ export const AuthPage: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  const displayedError = error || authError;
 
   useEffect(() => {
     if (isPasswordRecovery) {
@@ -70,6 +79,7 @@ export const AuthPage: React.FC = () => {
     const targetEmail = pendingConfirmEmail || email;
     if (!targetEmail) return;
     setError(null);
+    clearAuthError();
     setInfo(null);
     setSubmitting(true);
     try {
@@ -85,6 +95,7 @@ export const AuthPage: React.FC = () => {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    clearAuthError();
     setInfo(null);
     setSubmitting(true);
 
@@ -165,7 +176,12 @@ export const AuthPage: React.FC = () => {
         <div className="w-full max-w-md">
           {!config.supabaseConfigured && (
             <div role="alert" className="mb-6 p-3.5 rounded-lg bg-amber-500/10 border border-amber-500/25 text-xs text-amber-800 dark:text-amber-300">
-              Variáveis <span className="font-mono-nums">VITE_SUPABASE_URL</span> e <span className="font-mono-nums">VITE_SUPABASE_ANON_KEY</span> não configuradas neste ambiente.
+              {configError || (
+                <>
+                  Variáveis <span className="font-mono-nums">VITE_SUPABASE_URL</span> e{' '}
+                  <span className="font-mono-nums">VITE_SUPABASE_ANON_KEY</span> não configuradas neste ambiente.
+                </>
+              )}
             </div>
           )}
 
@@ -178,8 +194,8 @@ export const AuthPage: React.FC = () => {
               <p className="text-sm text-[#748486] dark:text-[#B4C2C4]">
                 {info || `Enviámos um email de verificação para ${pendingConfirmEmail}. Abra o link recebido para ativar a sua conta TOBE.`}
               </p>
-              {error && (
-                <p className="text-xs font-medium text-red-600 dark:text-red-400">{error}</p>
+              {displayedError && (
+                <p className="text-xs font-medium text-red-600 dark:text-red-400">{displayedError}</p>
               )}
               <div className="flex flex-col sm:flex-row gap-3 pt-2">
                 <button
@@ -197,6 +213,7 @@ export const AuthPage: React.FC = () => {
                     setPendingConfirmEmail(null);
                     setMode('login');
                     setError(null);
+                    clearAuthError();
                     setInfo(null);
                   }}
                   className="py-2.5 px-4 rounded-lg border border-black/10 dark:border-white/10 text-sm font-medium hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
@@ -214,6 +231,7 @@ export const AuthPage: React.FC = () => {
                     onClick={() => {
                       setMode('login');
                       setError(null);
+                      clearAuthError();
                       setInfo(null);
                     }}
                     className={`flex-1 py-2 text-sm font-medium rounded-md transition-colors ${
@@ -229,6 +247,7 @@ export const AuthPage: React.FC = () => {
                     onClick={() => {
                       setMode('register');
                       setError(null);
+                      clearAuthError();
                       setInfo(null);
                     }}
                     className={`flex-1 py-2 text-sm font-medium rounded-md transition-colors ${
@@ -244,6 +263,7 @@ export const AuthPage: React.FC = () => {
                     onClick={() => {
                       setMode('forgot');
                       setError(null);
+                      clearAuthError();
                       setInfo(null);
                     }}
                     className={`flex-1 py-2 text-sm font-medium rounded-md transition-colors ${
@@ -372,9 +392,9 @@ export const AuthPage: React.FC = () => {
                   </div>
                 )}
 
-                {error && (
+                {displayedError && (
                   <div role="alert" className="p-3 rounded-lg bg-red-500/10 border border-red-500/20 text-xs font-medium text-red-600 dark:text-red-400">
-                    {error}
+                    {displayedError}
                   </div>
                 )}
 
