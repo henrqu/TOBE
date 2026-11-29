@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Download, FileText } from 'lucide-react';
-import { fetchPrivateMediaUrl } from '../../services/apiClient';
+import { resolvePrivateStorageUrl } from '../../services/supabaseData';
 
 export function usePrivateMediaSrc(src: string | null | undefined): string | null {
   const [resolved, setResolved] = useState<string | null>(null);
@@ -10,12 +10,17 @@ export function usePrivateMediaSrc(src: string | null | undefined): string | nul
       setResolved(null);
       return;
     }
-    if (!src.startsWith('/api/media/')) {
+    if (
+      src.startsWith('http://') ||
+      src.startsWith('https://') ||
+      src.startsWith('blob:') ||
+      src.startsWith('data:')
+    ) {
       setResolved(src);
       return;
     }
     let active = true;
-    fetchPrivateMediaUrl(src)
+    resolvePrivateStorageUrl(src)
       .then((url) => {
         if (active) setResolved(url);
       })
@@ -54,7 +59,9 @@ export const Avatar: React.FC<AvatarProps> = ({ name, src, size = 'md', online }
     .join('');
 
   return (
-    <div className={`relative inline-flex items-center justify-center rounded-full bg-[#087E8B]/12 text-[#087E8B] dark:bg-[#42B8B0]/15 dark:text-[#42B8B0] font-semibold shrink-0 select-none ${SIZE_CLASSES[size]}`}>
+    <div
+      className={`relative inline-flex items-center justify-center rounded-full bg-[#087E8B]/12 text-[#087E8B] dark:bg-[#42B8B0]/15 dark:text-[#42B8B0] font-semibold shrink-0 select-none ${SIZE_CLASSES[size]}`}
+    >
       {resolved ? (
         <img
           src={resolved}
@@ -75,11 +82,17 @@ export const Avatar: React.FC<AvatarProps> = ({ name, src, size = 'md', online }
   );
 };
 
-export const PrivateImage: React.FC<{ src: string; alt: string; className?: string }> = ({ src, alt, className = '' }) => {
+export const PrivateImage: React.FC<{ src: string; alt: string; className?: string }> = ({
+  src,
+  alt,
+  className = '',
+}) => {
   const resolved = usePrivateMediaSrc(src);
   if (!resolved) {
     return (
-      <div className={`flex items-center justify-center bg-[#F4F7F7] dark:bg-[#192A2C] text-[#748486] text-xs rounded-lg p-6 ${className}`}>
+      <div
+        className={`flex items-center justify-center bg-[#F4F7F7] dark:bg-[#192A2C] text-[#748486] text-xs rounded-lg p-6 ${className}`}
+      >
         A carregar imagem...
       </div>
     );
@@ -91,7 +104,9 @@ export const PrivateVideo: React.FC<{ src: string; className?: string }> = ({ sr
   const resolved = usePrivateMediaSrc(src);
   if (!resolved) {
     return (
-      <div className={`flex items-center justify-center bg-[#F4F7F7] dark:bg-[#192A2C] text-[#748486] text-xs rounded-lg p-6 ${className}`}>
+      <div
+        className={`flex items-center justify-center bg-[#F4F7F7] dark:bg-[#192A2C] text-[#748486] text-xs rounded-lg p-6 ${className}`}
+      >
         A carregar vídeo...
       </div>
     );
@@ -114,10 +129,13 @@ export const PrivateFileDownload: React.FC<{ src: string; fileName: string; file
 }) => {
   const handleDownload = async () => {
     try {
-      const url = await fetchPrivateMediaUrl(src);
+      const url = await resolvePrivateStorageUrl(src);
+      if (!url) return;
       const a = document.createElement('a');
       a.href = url;
       a.download = fileName;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
       a.click();
     } catch {
       // handled cleanly

@@ -5,7 +5,6 @@ import {
   ArrowLeft,
   Ban,
   Check,
-  CheckCheck,
   Edit3,
   FileUp,
   Forward,
@@ -30,18 +29,34 @@ import {
   PrivateVideo,
 } from '../components/common/PrivateMedia';
 import { useAuth } from '../hooks/useAuth';
-import { apiRequest } from '../services/apiClient';
 import { decryptFromPeer, encryptForPeer, getKeyFingerprint } from '../services/e2ee';
-import type { Conversation, Message } from '../types/tobe';
+import {
+  blockUser,
+  editMessage,
+  fetchConversationFiles,
+  fetchConversationMessages,
+  fetchConversations,
+  markConversationRead,
+  searchConversationMessages,
+  sendMessage,
+  softDeleteMessage,
+  togglePinMessage,
+} from '../services/supabaseData';
+import type { Message } from '../types/tobe';
 
 interface ChatsPageProps {
   typingByConv: Record<string, string[]>;
+  onlineUserIds?: Set<string>;
   sendTyping: (conversationId: string, isTyping: boolean) => void;
 }
 
 const QUICK_EMOJIS = ['👍', '❤️', '😂', '👏', '🙏', '🔥'];
 
-export const ChatsPage: React.FC<ChatsPageProps> = ({ typingByConv, sendTyping }) => {
+export const ChatsPage: React.FC<ChatsPageProps> = ({
+  typingByConv,
+  onlineUserIds,
+  sendTyping,
+}) => {
   const { user } = useAuth();
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -69,7 +84,8 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({ typingByConv, sendTyping }
 
   const { data: conversations = [] } = useQuery({
     queryKey: ['conversations'],
-    queryFn: () => apiRequest<Conversation[]>('/api/conversations'),
+    queryFn: () => fetchConversations(user!.id, onlineUserIds),
+    enabled: Boolean(user),
   });
 
   const activeConv = useMemo(
@@ -79,24 +95,20 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({ typingByConv, sendTyping }
 
   const { data: messagesData } = useQuery({
     queryKey: ['messages', selectedId],
-    queryFn: () => apiRequest<{ messages: Message[]; hasMore: boolean }>(`/api/conversations/${selectedId}/messages?limit=50`),
-    enabled: Boolean(selectedId),
+    queryFn: () => fetchConversationMessages(selectedId!, 50),
+    enabled: Boolean(selectedId && user),
   });
 
   const { data: sharedFiles = [] } = useQuery({
     queryKey: ['conversation-files', selectedId],
-    queryFn: () =>
-      apiRequest<Array<{ id: string; url: string; fileName: string; mimeType: string; fileSizeBytes: number; createdAt: string }>>(
-        `/api/conversations/${selectedId}/files`,
-      ),
-    enabled: Boolean(selectedId && showInfo),
+    queryFn: () => fetchConversationFiles(selectedId!),
+    enabled: Boolean(selectedId && showInfo && user),
   });
 
   const { data: searchResults = [] } = useQuery({
     queryKey: ['messages-search', selectedId, inChatQuery],
-    queryFn: () =>
-      apiRequest<Message[]>(`/api/conversations/${selectedId}/messages/search?q=${encodeURIComponent(inChatQuery)}`),
-    enabled: Boolean(selectedId && showInChatSearch && inChatQuery.trim().length > 0),
+    queryFn: () => searchConversationMessages(selectedId!, inChatQuery),
+    enabled: Boolean(selectedId && showInChatSearch && inChatQuery.trim().length > 0 && user),
   });
 
   const messages = messagesData?.messages || [];
@@ -104,7 +116,7 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({ typingByConv, sendTyping }
   // Mark read on open / new messages
   useEffect(() => {
     if (!selectedId || !user) return;
-    apiRequest(`/api/conversations/${selectedId}/read`, { method: 'POST' })
+    markConversationRead(selectedId, user.id)
       .then(() => queryClient.invalidateQueries({ queryKey: ['conversations'] }))
       .catch(() => null);
   }, [selectedId, messages.length, user, queryClient]);
@@ -147,10 +159,7 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({ typingByConv, sendTyping }
     setSending(true);
     try {
       if (editingMsg) {
-        await apiRequest(`/api/conversations/messages/${editingMsg.id}`, {
-          method: 'PATCH',
-          body: JSON.stringify({ body: composerText.trim() }),
-        });
+        await editMessage(editingMsg.id, user.id, composerText.trim());
         setEditingMsg(null);
       } else {
         let bodyToSend = composerText.trim();
@@ -162,14 +171,13 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({ typingByConv, sendTyping }
             bodyToSend = '';
           }
         }
-        await apiRequest(`/api/conversations/${selectedId}/messages`, {
-          method: 'POST',
-          body: JSON.stringify({
-            messageType: 'text',
-            body: bodyToSend,
-            encryptedPayload,
-            replyToMessageId: replyTo?.id || null,
-          }),
+        await sendMessage({
+          conversationId: selectedId,
+          senderId: user.id,
+          messageType: 'text',
+          body: bodyToSend,
+          encryptedPayload,
+          replyToMessageId: replyTo?.id || null,
         });
         setReplyTo(null);
       }
@@ -187,50 +195,45 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({ typingByConv, sendTyping }
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file || !selectedId) return;
-    if (file.size > 25 * 1024 * 1024) {
-      setErrorBanner('O ficheiro excede o limite de 25 MB.');
+    if (!file || !selectedId || !user) return;
+    if (file.size > 50 * 1024 * 1024) {
+      setErrorBanner('O ficheiro excede o limite de 50 MB.');
       return;
     }
     setSending(true);
     setErrorBanner(null);
-    const reader = new FileReader();
-    reader.onload = async () => {
-      try {
-        const dataUrl = reader.result as string;
-        const messageType = file.type.startsWith('image/')
-          ? 'image'
-          : file.type.startsWith('video/')
-            ? 'video'
-            : file.type.startsWith('audio/')
-              ? 'audio'
-              : 'document';
+    try {
+      const messageType = file.type.startsWith('image/')
+        ? 'image'
+        : file.type.startsWith('video/')
+          ? 'video'
+          : file.type.startsWith('audio/')
+            ? 'audio'
+            : 'document';
 
-        await apiRequest(`/api/conversations/${selectedId}/messages`, {
-          method: 'POST',
-          body: JSON.stringify({
-            messageType,
-            body: '',
-            attachment: {
-              dataUrl,
-              fileName: file.name,
-              mimeType: file.type || 'application/octet-stream',
-            },
-          }),
-        });
-        queryClient.invalidateQueries({ queryKey: ['messages', selectedId] });
-        queryClient.invalidateQueries({ queryKey: ['conversations'] });
-      } catch (err: unknown) {
-        setErrorBanner((err as Error).message || 'Não foi possível enviar o ficheiro.');
-      } finally {
-        setSending(false);
-      }
-    };
-    reader.readAsDataURL(file);
+      await sendMessage({
+        conversationId: selectedId,
+        senderId: user.id,
+        messageType,
+        body: '',
+        attachment: {
+          blob: file,
+          fileName: file.name,
+          mimeType: file.type || 'application/octet-stream',
+        },
+      });
+      queryClient.invalidateQueries({ queryKey: ['messages', selectedId] });
+      queryClient.invalidateQueries({ queryKey: ['conversations'] });
+      queryClient.invalidateQueries({ queryKey: ['conversation-files', selectedId] });
+    } catch (err: unknown) {
+      setErrorBanner((err as Error).message || 'Não foi possível enviar o ficheiro.');
+    } finally {
+      setSending(false);
+    }
   };
 
   const toggleVoiceRecording = async () => {
-    if (!selectedId) return;
+    if (!selectedId || !user) return;
     if (recording && mediaRecorderRef.current) {
       mediaRecorderRef.current.stop();
       setRecording(false);
@@ -244,27 +247,26 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({ typingByConv, sendTyping }
       recorder.ondataavailable = (ev) => {
         if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
       };
-      recorder.onstop = () => {
+      recorder.onstop = async () => {
         stream.getTracks().forEach((t) => t.stop());
         const blob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
-        const reader = new FileReader();
-        reader.onload = async () => {
-          await apiRequest(`/api/conversations/${selectedId}/messages`, {
-            method: 'POST',
-            body: JSON.stringify({
-              messageType: 'voice',
-              body: '',
-              attachment: {
-                dataUrl: reader.result,
-                fileName: `voz-${Date.now()}.webm`,
-                mimeType: 'audio/webm',
-              },
-            }),
+        try {
+          await sendMessage({
+            conversationId: selectedId,
+            senderId: user.id,
+            messageType: 'voice',
+            body: '',
+            attachment: {
+              blob,
+              fileName: `voz-${Date.now()}.webm`,
+              mimeType: 'audio/webm',
+            },
           });
           queryClient.invalidateQueries({ queryKey: ['messages', selectedId] });
           queryClient.invalidateQueries({ queryKey: ['conversations'] });
-        };
-        reader.readAsDataURL(blob);
+        } catch (err: unknown) {
+          setErrorBanner((err as Error).message || 'Não foi possível enviar a nota de voz.');
+        }
       };
       mediaRecorderRef.current = recorder;
       recorder.start();
@@ -274,47 +276,42 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({ typingByConv, sendTyping }
     }
   };
 
-  const toggleReaction = async (messageId: string, emoji: string) => {
-    await apiRequest(`/api/conversations/messages/${messageId}/reactions`, {
-      method: 'POST',
-      body: JSON.stringify({ emoji }),
-    });
+  const handleDeleteMessage = async (messageId: string) => {
+    if (!user) return;
+    await softDeleteMessage(messageId, user.id);
     queryClient.invalidateQueries({ queryKey: ['messages', selectedId] });
+    queryClient.invalidateQueries({ queryKey: ['conversations'] });
   };
 
-  const deleteMessage = async (messageId: string) => {
-    await apiRequest(`/api/conversations/messages/${messageId}`, { method: 'DELETE' });
-    queryClient.invalidateQueries({ queryKey: ['messages', selectedId] });
-  };
-
-  const pinMessage = async (messageId: string) => {
-    await apiRequest(`/api/conversations/messages/${messageId}/pin`, { method: 'POST' });
+  const handlePinMessage = async (msg: Message) => {
+    if (!user) return;
+    await togglePinMessage(msg.id, user.id, msg.isPinned);
     queryClient.invalidateQueries({ queryKey: ['messages', selectedId] });
   };
 
   const forwardToConversation = async (targetConvId: string) => {
-    if (!forwardingMsg) return;
+    if (!forwardingMsg || !user) return;
     const text = decryptedMap[forwardingMsg.id] || forwardingMsg.body || 'Mensagem reencaminhada';
-    await apiRequest(`/api/conversations/${targetConvId}/messages`, {
-      method: 'POST',
-      body: JSON.stringify({
-        messageType: 'text',
-        body: text,
-        forwardedFromMessageId: forwardingMsg.id,
-      }),
+    await sendMessage({
+      conversationId: targetConvId,
+      senderId: user.id,
+      messageType: 'text',
+      body: text,
+      forwardedFromMessageId: forwardingMsg.id,
     });
     setForwardingMsg(null);
     queryClient.invalidateQueries({ queryKey: ['conversations'] });
+    if (targetConvId === selectedId) {
+      queryClient.invalidateQueries({ queryKey: ['messages', selectedId] });
+    }
   };
 
   const blockPeer = async () => {
     if (!activeConv?.peer) return;
-    await apiRequest('/api/contacts/block', {
-      method: 'POST',
-      body: JSON.stringify({ userId: activeConv.peer.id }),
-    });
+    await blockUser(activeConv.peer.id);
     queryClient.invalidateQueries({ queryKey: ['conversations'] });
     queryClient.invalidateQueries({ queryKey: ['contacts'] });
+    queryClient.invalidateQueries({ queryKey: ['blocked-users'] });
   };
 
   const filteredConversations = conversations.filter((c) => {
@@ -351,7 +348,7 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({ typingByConv, sendTyping }
           {filteredConversations.length === 0 ? (
             <div className="p-6 text-center text-xs text-[#748486] space-y-2">
               <p>Sem conversas disponíveis.</p>
-              <p>Convide um contacto ou crie um grupo para começar.</p>
+              <p>Convide um contacto na secção Convites para começar.</p>
             </div>
           ) : (
             filteredConversations.map((conv) => {
@@ -519,8 +516,6 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({ typingByConv, sendTyping }
                   : m.body;
 
               const repliedMsg = m.replyToMessageId ? messages.find((x) => x.id === m.replyToMessageId) : null;
-              const isRead = m.receipts.some((r) => r.status === 'read');
-              const isDelivered = m.receipts.some((r) => r.status === 'delivered');
 
               return (
                 <div key={m.id} className={`flex ${isOwn ? 'justify-end' : 'justify-start'} group`}>
@@ -572,27 +567,6 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({ typingByConv, sendTyping }
                       </p>
                     )}
 
-                    {/* Reactions */}
-                    {m.reactions.length > 0 && (
-                      <div className="flex flex-wrap gap-1 pt-0.5">
-                        {Array.from(new Set(m.reactions.map((r) => r.emoji))).map((emoji) => {
-                          const count = m.reactions.filter((r) => r.emoji === emoji).length;
-                          return (
-                            <button
-                              key={emoji}
-                              type="button"
-                              onClick={() => toggleReaction(m.id, emoji)}
-                              className={`px-1.5 py-0.5 rounded text-xs ${
-                                isOwn ? 'bg-white/20 text-white' : 'bg-[#F4F7F7] dark:bg-[#101C1E]'
-                              }`}
-                            >
-                              {emoji} {count}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-
                     <div className={`flex items-center justify-between gap-3 pt-0.5 text-[10px] ${isOwn ? 'text-white/75' : 'text-[#748486]'}`}>
                       <span className="inline-flex items-center gap-1 tabular-nums">
                         {m.encryptedPayload && <Lock className="w-2.5 h-2.5" />}
@@ -606,15 +580,14 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({ typingByConv, sendTyping }
                             <button type="button" onClick={() => setReplyTo(m)} title="Responder">
                               <Reply className="w-3 h-3" />
                             </button>
-                            <button type="button" onClick={() => toggleReaction(m.id, '👍')} title="Reagir">
-                              <Smile className="w-3 h-3" />
-                            </button>
                             <button type="button" onClick={() => setForwardingMsg(m)} title="Reencaminhar">
                               <Forward className="w-3 h-3" />
                             </button>
-                            <button type="button" onClick={() => pinMessage(m.id)} title="Fixar">
-                              <Pin className="w-3 h-3" />
-                            </button>
+                            {isOwn && (
+                              <button type="button" onClick={() => handlePinMessage(m)} title="Fixar">
+                                <Pin className="w-3 h-3" />
+                              </button>
+                            )}
                             {isOwn && !m.encryptedPayload && (
                               <button
                                 type="button"
@@ -628,13 +601,13 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({ typingByConv, sendTyping }
                               </button>
                             )}
                             {isOwn && (
-                              <button type="button" onClick={() => deleteMessage(m.id)} title="Eliminar">
+                              <button type="button" onClick={() => handleDeleteMessage(m.id)} title="Eliminar">
                                 <Trash2 className="w-3 h-3" />
                               </button>
                             )}
                           </div>
                         )}
-                        {isOwn && (isRead ? <CheckCheck className="w-3.5 h-3.5" /> : isDelivered ? <CheckCheck className="w-3.5 h-3.5 opacity-70" /> : <Check className="w-3.5 h-3.5 opacity-70" />)}
+                        {isOwn && <Check className="w-3.5 h-3.5 opacity-80" />}
                       </div>
                     </div>
                   </div>
@@ -760,7 +733,7 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({ typingByConv, sendTyping }
             <Lock className="w-8 h-8 text-[#087E8B] dark:text-[#42B8B0] mx-auto" />
             <h2 className="font-display text-lg font-semibold">Selecione uma conversa</h2>
             <p className="text-xs text-[#748486]">
-              Todas as mensagens são trocadas exclusivamente entre contactos autorizados e grupos privados.
+              Todas as mensagens são trocadas exclusivamente entre contactos autorizados.
             </p>
           </div>
         </section>

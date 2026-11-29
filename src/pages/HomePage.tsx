@@ -1,39 +1,44 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowRight, CheckCircle2, KeyRound, Link2, MessageSquare, Shield, UserCheck, Users } from 'lucide-react';
+import { ArrowRight, CheckCircle2, KeyRound, Link2, MessageSquare, UserCheck, Users } from 'lucide-react';
 import { Avatar } from '../components/common/PrivateMedia';
 import { useAuth } from '../hooks/useAuth';
-import { apiRequest } from '../services/apiClient';
 import { getKeyFingerprint } from '../services/e2ee';
-import type { Contact, ContactRequest, Conversation, GroupItem } from '../types/tobe';
+import {
+  confirmInvitationInitiator,
+  fetchConversations,
+  fetchMyContactRequests,
+  fetchMyContacts,
+} from '../services/supabaseData';
 
-export const HomePage: React.FC = () => {
-  const { user, refreshProfile } = useAuth();
+interface HomePageProps {
+  onlineUserIds?: Set<string>;
+}
+
+export const HomePage: React.FC<HomePageProps> = ({ onlineUserIds }) => {
+  const { user, resendConfirmationEmail } = useAuth();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [fingerprint, setFingerprint] = useState<string | null>(null);
   const [verifyMsg, setVerifyMsg] = useState<string | null>(null);
-  const [devVerifyToken, setDevVerifyToken] = useState<string | null>(null);
 
   const { data: contacts = [] } = useQuery({
     queryKey: ['contacts'],
-    queryFn: () => apiRequest<Contact[]>('/api/contacts'),
+    queryFn: () => fetchMyContacts(user!.id, onlineUserIds),
+    enabled: Boolean(user),
   });
 
   const { data: conversations = [] } = useQuery({
     queryKey: ['conversations'],
-    queryFn: () => apiRequest<Conversation[]>('/api/conversations'),
+    queryFn: () => fetchConversations(user!.id, onlineUserIds),
+    enabled: Boolean(user),
   });
 
   const { data: requests = [] } = useQuery({
     queryKey: ['contact-requests'],
-    queryFn: () => apiRequest<ContactRequest[]>('/api/invitations/requests'),
-  });
-
-  const { data: groups = [] } = useQuery({
-    queryKey: ['groups'],
-    queryFn: () => apiRequest<GroupItem[]>('/api/groups'),
+    queryFn: () => fetchMyContactRequests(user!.id),
+    enabled: Boolean(user),
   });
 
   useEffect(() => {
@@ -47,36 +52,21 @@ export const HomePage: React.FC = () => {
   );
 
   const handleResendVerification = async () => {
-    const res = await apiRequest<{ smtpConfigured: boolean; devVerificationToken?: string }>('/api/auth/resend-verification', {
-      method: 'POST',
-    });
-    if (res.devVerificationToken) {
-      setDevVerifyToken(res.devVerificationToken);
-      setVerifyMsg('Link de confirmação gerado. Clique em Confirmar agora.');
-    } else {
+    if (!user?.email) return;
+    try {
+      await resendConfirmationEmail(user.email);
       setVerifyMsg('Enviámos um novo email de confirmação.');
+    } catch (err: unknown) {
+      setVerifyMsg((err as Error).message || 'Não foi possível reenviar o email.');
     }
   };
 
-  const handleConfirmDevToken = async () => {
-    if (!devVerifyToken) return;
-    await apiRequest('/api/auth/verify-email', {
-      method: 'POST',
-      body: JSON.stringify({ token: devVerifyToken }),
-    });
-    setDevVerifyToken(null);
-    setVerifyMsg(null);
-    await refreshProfile();
-  };
-
   const handleRespondRequest = async (id: string, approve: boolean) => {
-    await apiRequest(`/api/invitations/requests/${id}/respond`, {
-      method: 'POST',
-      body: JSON.stringify({ approve }),
-    });
+    await confirmInvitationInitiator(id, approve);
     queryClient.invalidateQueries({ queryKey: ['contact-requests'] });
     queryClient.invalidateQueries({ queryKey: ['contacts'] });
     queryClient.invalidateQueries({ queryKey: ['conversations'] });
+    queryClient.invalidateQueries({ queryKey: ['notifications'] });
   };
 
   return (
@@ -111,29 +101,19 @@ export const HomePage: React.FC = () => {
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            {devVerifyToken ? (
-              <button
-                type="button"
-                onClick={handleConfirmDevToken}
-                className="px-3.5 py-2 rounded-lg bg-[#087E8B] text-white text-xs font-medium"
-              >
-                Confirmar agora
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={handleResendVerification}
-                className="px-3.5 py-2 rounded-lg border border-black/10 dark:border-white/10 text-xs font-medium hover:bg-white dark:hover:bg-[#101C1E]"
-              >
-                Confirmar email
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={handleResendVerification}
+              className="px-3.5 py-2 rounded-lg border border-black/10 dark:border-white/10 text-xs font-medium hover:bg-white dark:hover:bg-[#101C1E]"
+            >
+              Reenviar email
+            </button>
           </div>
         </div>
       )}
 
       {/* Summary Stats Grid */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <Link
           to="/app/chats"
           className="p-5 rounded-xl border border-black/8 dark:border-white/8 bg-white dark:bg-[#192A2C] hover:border-[#087E8B]/40 transition-colors"
@@ -150,15 +130,6 @@ export const HomePage: React.FC = () => {
           <Users className="w-5 h-5 text-[#087E8B] dark:text-[#42B8B0]" />
           <p className="mt-3 font-display text-2xl font-bold tabular-nums">{contacts.length}</p>
           <p className="text-xs text-[#748486] mt-0.5">Contactos autorizados</p>
-        </Link>
-
-        <Link
-          to="/app/groups"
-          className="p-5 rounded-xl border border-black/8 dark:border-white/8 bg-white dark:bg-[#192A2C] hover:border-[#087E8B]/40 transition-colors"
-        >
-          <Shield className="w-5 h-5 text-[#087E8B] dark:text-[#42B8B0]" />
-          <p className="mt-3 font-display text-2xl font-bold tabular-nums">{groups.length}</p>
-          <p className="text-xs text-[#748486] mt-0.5">Grupos privados</p>
         </Link>
 
         <Link

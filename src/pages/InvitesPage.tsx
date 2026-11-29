@@ -2,8 +2,16 @@ import React, { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Check, Copy, Link2, Plus, Share2, Trash2, X } from 'lucide-react';
 import { Avatar } from '../components/common/PrivateMedia';
-import { apiRequest } from '../services/apiClient';
-import type { ContactRequest, Invitation } from '../types/tobe';
+import { useAuth } from '../hooks/useAuth';
+import {
+  acceptInvitationRecipient,
+  confirmInvitationInitiator,
+  createInvitation,
+  fetchMyContactRequests,
+  fetchMyInvitations,
+  revokeInvitation,
+} from '../services/supabaseData';
+import type { ContactRequest } from '../types/tobe';
 
 const STATE_LABELS: Record<ContactRequest['state'], string> = {
   pending_recipient: 'Aguarda destinatário',
@@ -15,6 +23,7 @@ const STATE_LABELS: Record<ContactRequest['state'], string> = {
 };
 
 export const InvitesPage: React.FC = () => {
+  const { user } = useAuth();
   const queryClient = useQueryClient();
   const [label, setLabel] = useState('');
   const [expiresInHours, setExpiresInHours] = useState(48);
@@ -25,23 +34,23 @@ export const InvitesPage: React.FC = () => {
 
   const { data: invites = [] } = useQuery({
     queryKey: ['invitations'],
-    queryFn: () => apiRequest<Invitation[]>('/api/invitations'),
+    queryFn: () => fetchMyInvitations(user!.id),
+    enabled: Boolean(user),
   });
 
   const { data: requests = [] } = useQuery({
     queryKey: ['contact-requests'],
-    queryFn: () => apiRequest<ContactRequest[]>('/api/invitations/requests'),
+    queryFn: () => fetchMyContactRequests(user!.id),
+    enabled: Boolean(user),
   });
 
   const createInvite = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!user) return;
     setError(null);
     setCopied(false);
     try {
-      const res = await apiRequest<Invitation & { token: string }>('/api/invitations', {
-        method: 'POST',
-        body: JSON.stringify({ label, expiresInHours, maxUses: 1 }),
-      });
+      const res = await createInvitation(user.id, { label, expiresInHours, maxUses: 1 });
       const url = `${window.location.origin}/invite/${res.token}`;
       setCreatedLink(url);
       setLabel('');
@@ -52,30 +61,37 @@ export const InvitesPage: React.FC = () => {
   };
 
   const revokeInvite = async (id: string) => {
-    await apiRequest(`/api/invitations/${id}`, { method: 'DELETE' });
-    queryClient.invalidateQueries({ queryKey: ['invitations'] });
+    setError(null);
+    try {
+      await revokeInvitation(id);
+      queryClient.invalidateQueries({ queryKey: ['invitations'] });
+    } catch (err: unknown) {
+      setError((err as Error).message || 'Não foi possível cancelar o convite.');
+    }
   };
 
   const respondRequest = async (id: string, approve: boolean) => {
-    await apiRequest(`/api/invitations/requests/${id}/respond`, {
-      method: 'POST',
-      body: JSON.stringify({ approve }),
-    });
-    queryClient.invalidateQueries({ queryKey: ['contact-requests'] });
-    queryClient.invalidateQueries({ queryKey: ['contacts'] });
-    queryClient.invalidateQueries({ queryKey: ['conversations'] });
+    setError(null);
+    try {
+      await confirmInvitationInitiator(id, approve);
+      queryClient.invalidateQueries({ queryKey: ['contact-requests'] });
+      queryClient.invalidateQueries({ queryKey: ['contacts'] });
+      queryClient.invalidateQueries({ queryKey: ['conversations'] });
+      queryClient.invalidateQueries({ queryKey: ['notifications'] });
+    } catch (err: unknown) {
+      setError((err as Error).message || 'Não foi possível confirmar o pedido.');
+    }
   };
 
   const acceptManualToken = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
-    const cleaned = manualToken.includes('/invite/') ? manualToken.split('/invite/').pop() || '' : manualToken.trim();
+    const cleaned = manualToken.includes('/invite/')
+      ? manualToken.split('/invite/').pop()?.split(/[?#]/)[0] || ''
+      : manualToken.trim();
     if (!cleaned) return;
     try {
-      await apiRequest('/api/invitations/accept', {
-        method: 'POST',
-        body: JSON.stringify({ token: cleaned, decision: 'accept' }),
-      });
+      await acceptInvitationRecipient(cleaned, 'accept');
       setManualToken('');
       queryClient.invalidateQueries({ queryKey: ['contact-requests'] });
     } catch (err: unknown) {
@@ -104,7 +120,7 @@ export const InvitesPage: React.FC = () => {
       <div>
         <h1 className="font-display text-2xl font-bold tracking-tight">Convites e Aprovação Mútua</h1>
         <p className="text-sm text-[#748486] mt-1">
-          Os links são de utilização única, armazenados apenas em hash criptográfico e exigem aprovação de ambas as partes.
+          Os links são de utilização única, armazenados apenas em hash SHA-256 e exigem aprovação de ambas as partes.
         </p>
       </div>
 

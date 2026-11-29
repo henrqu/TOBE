@@ -3,10 +3,22 @@ import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Ban, Link2, MessageSquare, ShieldOff, Trash2, Users } from 'lucide-react';
 import { Avatar } from '../components/common/PrivateMedia';
-import { apiRequest } from '../services/apiClient';
-import type { BlockedUser, Contact, Conversation } from '../types/tobe';
+import { useAuth } from '../hooks/useAuth';
+import {
+  blockUser,
+  fetchConversations,
+  fetchMyBlockedUsers,
+  fetchMyContacts,
+  removeContact,
+  unblockUser,
+} from '../services/supabaseData';
 
-export const ContactsPage: React.FC = () => {
+interface ContactsPageProps {
+  onlineUserIds?: Set<string>;
+}
+
+export const ContactsPage: React.FC<ContactsPageProps> = ({ onlineUserIds }) => {
+  const { user } = useAuth();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [tab, setTab] = useState<'authorized' | 'blocked'>('authorized');
@@ -14,17 +26,20 @@ export const ContactsPage: React.FC = () => {
 
   const { data: contacts = [], isLoading } = useQuery({
     queryKey: ['contacts'],
-    queryFn: () => apiRequest<Contact[]>('/api/contacts'),
+    queryFn: () => fetchMyContacts(user!.id, onlineUserIds),
+    enabled: Boolean(user),
   });
 
   const { data: blocked = [] } = useQuery({
     queryKey: ['blocked-users'],
-    queryFn: () => apiRequest<BlockedUser[]>('/api/contacts/blocked'),
+    queryFn: () => fetchMyBlockedUsers(),
+    enabled: Boolean(user),
   });
 
   const { data: conversations = [] } = useQuery({
     queryKey: ['conversations'],
-    queryFn: () => apiRequest<Conversation[]>('/api/conversations'),
+    queryFn: () => fetchConversations(user!.id, onlineUserIds),
+    enabled: Boolean(user),
   });
 
   const openChatWith = (contactId: string) => {
@@ -36,24 +51,27 @@ export const ContactsPage: React.FC = () => {
     }
   };
 
-  const handleBlock = async (userId: string) => {
-    await apiRequest('/api/contacts/block', {
-      method: 'POST',
-      body: JSON.stringify({ userId }),
-    });
+  const handleBlock = async (targetUserId: string) => {
+    await blockUser(targetUserId);
     queryClient.invalidateQueries({ queryKey: ['contacts'] });
     queryClient.invalidateQueries({ queryKey: ['blocked-users'] });
     queryClient.invalidateQueries({ queryKey: ['conversations'] });
+    queryClient.invalidateQueries({ queryKey: ['contact-requests'] });
   };
 
-  const handleUnblock = async (userId: string) => {
-    await apiRequest(`/api/contacts/block/${userId}`, { method: 'DELETE' });
+  const handleUnblock = async (targetUserId: string) => {
+    if (!user) return;
+    await unblockUser(targetUserId);
     queryClient.invalidateQueries({ queryKey: ['blocked-users'] });
+    queryClient.invalidateQueries({ queryKey: ['conversations'] });
+    queryClient.invalidateQueries({ queryKey: ['contact-requests'] });
   };
 
-  const handleRemove = async (userId: string) => {
-    await apiRequest(`/api/contacts/${userId}`, { method: 'DELETE' });
+  const handleRemove = async (targetUserId: string) => {
+    await removeContact(targetUserId);
     queryClient.invalidateQueries({ queryKey: ['contacts'] });
+    queryClient.invalidateQueries({ queryKey: ['contact-requests'] });
+    queryClient.invalidateQueries({ queryKey: ['conversations'] });
   };
 
   const filteredContacts = contacts.filter(

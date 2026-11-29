@@ -1,30 +1,49 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { ArrowRight, CheckCircle2, Eye, EyeOff, KeyRound, Lock, Mail, Upload, UserCheck } from 'lucide-react';
+import { ArrowRight, CheckCircle2, Eye, EyeOff, KeyRound, Lock, Mail, RefreshCw, Upload, UserCheck } from 'lucide-react';
 import { TobeLogo } from '../components/brand/TobeLogo';
 import { useAuth } from '../hooks/useAuth';
-import { apiRequest } from '../services/apiClient';
 
 export const AuthPage: React.FC = () => {
-  const { login, register, config, refreshProfile } = useAuth();
+  const {
+    login,
+    register,
+    resendConfirmationEmail,
+    sendPasswordReset,
+    updatePassword,
+    isPasswordRecovery,
+    clearPasswordRecovery,
+    config,
+  } = useAuth();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const redirectTarget = searchParams.get('redirect') || '/app';
-  const verifyTokenParam = searchParams.get('verify');
 
-  const [mode, setMode] = useState<'login' | 'register' | 'forgot'>(
-    searchParams.get('mode') === 'register' ? 'register' : 'login',
-  );
+  const initialMode =
+    isPasswordRecovery || searchParams.get('mode') === 'reset'
+      ? 'reset'
+      : searchParams.get('mode') === 'register'
+        ? 'register'
+        : 'login';
+
+  const [mode, setMode] = useState<'login' | 'register' | 'forgot' | 'reset'>(initialMode);
   const [fullName, setFullName] = useState('');
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [avatarDataUrl, setAvatarDataUrl] = useState<string | undefined>();
+  const [pendingConfirmEmail, setPendingConfirmEmail] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
-  const [devVerifyToken, setDevVerifyToken] = useState<string | null>(verifyTokenParam);
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (isPasswordRecovery) {
+      setMode('reset');
+    }
+  }, [isPasswordRecovery]);
 
   const handleAvatarChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -47,20 +66,17 @@ export const AuthPage: React.FC = () => {
     reader.readAsDataURL(file);
   };
 
-  const handleConfirmEmailToken = async (tokenToVerify: string) => {
+  const handleResendConfirmation = async () => {
+    const targetEmail = pendingConfirmEmail || email;
+    if (!targetEmail) return;
     setError(null);
+    setInfo(null);
     setSubmitting(true);
     try {
-      await apiRequest('/api/auth/verify-email', {
-        method: 'POST',
-        body: JSON.stringify({ token: tokenToVerify }),
-      });
-      await refreshProfile();
-      setDevVerifyToken(null);
-      setInfo('Email confirmado com sucesso.');
-      navigate(redirectTarget, { replace: true });
+      await resendConfirmationEmail(targetEmail);
+      setInfo(`Reenviámos o email de confirmação para ${targetEmail}. Verifique a caixa de entrada e o spam.`);
     } catch (err: unknown) {
-      setError((err as Error).message || 'Não foi possível confirmar o email.');
+      setError((err as Error).message || 'Não foi possível reenviar o email de confirmação.');
     } finally {
       setSubmitting(false);
     }
@@ -78,21 +94,32 @@ export const AuthPage: React.FC = () => {
         navigate(redirectTarget, { replace: true });
       } else if (mode === 'register') {
         const result = await register({ fullName, username, email, password, avatarDataUrl });
-        if (result.devVerificationToken) {
-          setDevVerifyToken(result.devVerificationToken);
+        if (result.emailConfirmationRequired) {
+          setPendingConfirmEmail(email.trim().toLowerCase());
           setInfo(result.verificationNotice);
         } else {
           navigate(redirectTarget, { replace: true });
         }
-      } else {
-        const res = await apiRequest<{ message: string }>('/api/auth/forgot-password', {
-          method: 'POST',
-          body: JSON.stringify({ email }),
-        });
-        setInfo(res.message);
+      } else if (mode === 'forgot') {
+        await sendPasswordReset(email);
+        setInfo('Se o endereço existir, receberá um email com instruções para redefinir a palavra-passe.');
+      } else if (mode === 'reset') {
+        if (password.length < 8) {
+          throw new Error('A nova palavra-passe deve ter pelo menos 8 caracteres.');
+        }
+        if (password !== confirmPassword) {
+          throw new Error('As palavras-passe não coincidem.');
+        }
+        await updatePassword(password);
+        setInfo('Palavra-passe atualizada com sucesso.');
+        navigate(redirectTarget, { replace: true });
       }
     } catch (err: unknown) {
-      setError((err as Error).message || 'Ocorreu um erro inesperado.');
+      const msg = (err as Error).message || 'Ocorreu um erro inesperado.';
+      setError(msg);
+      if (msg.toLowerCase().includes('não confirmado') && email.trim()) {
+        setPendingConfirmEmail(email.trim().toLowerCase());
+      }
     } finally {
       setSubmitting(false);
     }
@@ -136,14 +163,20 @@ export const AuthPage: React.FC = () => {
       {/* Right Auth Form Column */}
       <div className="lg:col-span-7 flex items-center justify-center px-6 py-12">
         <div className="w-full max-w-md">
-          {devVerifyToken ? (
+          {!config.supabaseConfigured && (
+            <div role="alert" className="mb-6 p-3.5 rounded-lg bg-amber-500/10 border border-amber-500/25 text-xs text-amber-800 dark:text-amber-300">
+              Variáveis <span className="font-mono-nums">VITE_SUPABASE_URL</span> e <span className="font-mono-nums">VITE_SUPABASE_ANON_KEY</span> não configuradas neste ambiente.
+            </div>
+          )}
+
+          {pendingConfirmEmail ? (
             <div className="rounded-xl border border-black/10 dark:border-white/10 bg-[#F4F7F7] dark:bg-[#192A2C] p-6 space-y-4">
               <div className="flex items-center gap-2.5 text-[#087E8B] dark:text-[#42B8B0]">
                 <CheckCircle2 className="w-5 h-5" />
-                <h2 className="font-display text-lg font-semibold">Confirmar endereço de email</h2>
+                <h2 className="font-display text-lg font-semibold">Confirme o seu email</h2>
               </div>
               <p className="text-sm text-[#748486] dark:text-[#B4C2C4]">
-                {info || 'Confirme o seu email para concluir a ativação segura da sua conta TOBE.'}
+                {info || `Enviámos um email de verificação para ${pendingConfirmEmail}. Abra o link recebido para ativar a sua conta TOBE.`}
               </p>
               {error && (
                 <p className="text-xs font-medium text-red-600 dark:text-red-400">{error}</p>
@@ -152,79 +185,89 @@ export const AuthPage: React.FC = () => {
                 <button
                   type="button"
                   disabled={submitting}
-                  onClick={() => handleConfirmEmailToken(devVerifyToken)}
-                  className="flex-1 py-2.5 px-4 rounded-lg bg-[#087E8B] hover:bg-[#066974] text-white text-sm font-medium transition-colors"
+                  onClick={handleResendConfirmation}
+                  className="flex-1 py-2.5 px-4 rounded-lg bg-[#087E8B] hover:bg-[#066974] disabled:opacity-60 text-white text-sm font-medium inline-flex items-center justify-center gap-1.5 transition-colors"
                 >
-                  Confirmar email agora
+                  <RefreshCw className="w-4 h-4" />
+                  Reenviar confirmação
                 </button>
                 <button
                   type="button"
-                  onClick={() => navigate(redirectTarget, { replace: true })}
+                  onClick={() => {
+                    setPendingConfirmEmail(null);
+                    setMode('login');
+                    setError(null);
+                    setInfo(null);
+                  }}
                   className="py-2.5 px-4 rounded-lg border border-black/10 dark:border-white/10 text-sm font-medium hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
                 >
-                  Continuar para a conta
+                  Voltar ao login
                 </button>
               </div>
             </div>
           ) : (
             <>
-              <div className="flex items-center gap-1 p-1 rounded-lg bg-[#F4F7F7] dark:bg-[#192A2C] mb-8">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMode('login');
-                    setError(null);
-                    setInfo(null);
-                  }}
-                  className={`flex-1 py-2 text-sm font-medium rounded-md transition-colors ${
-                    mode === 'login'
-                      ? 'bg-white dark:bg-[#101C1E] text-[#172A2C] dark:text-[#F4F7F7] shadow-sm'
-                      : 'text-[#748486] hover:text-[#172A2C] dark:hover:text-white'
-                  }`}
-                >
-                  Entrar
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMode('register');
-                    setError(null);
-                    setInfo(null);
-                  }}
-                  className={`flex-1 py-2 text-sm font-medium rounded-md transition-colors ${
-                    mode === 'register'
-                      ? 'bg-white dark:bg-[#101C1E] text-[#172A2C] dark:text-[#F4F7F7] shadow-sm'
-                      : 'text-[#748486] hover:text-[#172A2C] dark:hover:text-white'
-                  }`}
-                >
-                  Criar conta
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMode('forgot');
-                    setError(null);
-                    setInfo(null);
-                  }}
-                  className={`flex-1 py-2 text-sm font-medium rounded-md transition-colors ${
-                    mode === 'forgot'
-                      ? 'bg-white dark:bg-[#101C1E] text-[#172A2C] dark:text-[#F4F7F7] shadow-sm'
-                      : 'text-[#748486] hover:text-[#172A2C] dark:hover:text-white'
-                  }`}
-                >
-                  Recuperar
-                </button>
-              </div>
+              {mode !== 'reset' && (
+                <div className="flex items-center gap-1 p-1 rounded-lg bg-[#F4F7F7] dark:bg-[#192A2C] mb-8">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('login');
+                      setError(null);
+                      setInfo(null);
+                    }}
+                    className={`flex-1 py-2 text-sm font-medium rounded-md transition-colors ${
+                      mode === 'login'
+                        ? 'bg-white dark:bg-[#101C1E] text-[#172A2C] dark:text-[#F4F7F7] shadow-sm'
+                        : 'text-[#748486] hover:text-[#172A2C] dark:hover:text-white'
+                    }`}
+                  >
+                    Entrar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('register');
+                      setError(null);
+                      setInfo(null);
+                    }}
+                    className={`flex-1 py-2 text-sm font-medium rounded-md transition-colors ${
+                      mode === 'register'
+                        ? 'bg-white dark:bg-[#101C1E] text-[#172A2C] dark:text-[#F4F7F7] shadow-sm'
+                        : 'text-[#748486] hover:text-[#172A2C] dark:hover:text-white'
+                    }`}
+                  >
+                    Criar conta
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('forgot');
+                      setError(null);
+                      setInfo(null);
+                    }}
+                    className={`flex-1 py-2 text-sm font-medium rounded-md transition-colors ${
+                      mode === 'forgot'
+                        ? 'bg-white dark:bg-[#101C1E] text-[#172A2C] dark:text-[#F4F7F7] shadow-sm'
+                        : 'text-[#748486] hover:text-[#172A2C] dark:hover:text-white'
+                    }`}
+                  >
+                    Recuperar
+                  </button>
+                </div>
+              )}
 
               <h2 className="font-display text-2xl font-bold tracking-tight">
                 {mode === 'login' && 'Bem-vindo de volta'}
                 {mode === 'register' && 'Criar conta privada TOBE'}
                 {mode === 'forgot' && 'Recuperar palavra-passe'}
+                {mode === 'reset' && 'Definir nova palavra-passe'}
               </h2>
               <p className="mt-1.5 text-sm text-[#748486]">
                 {mode === 'login' && 'Aceda às suas conversas e ligações privadas.'}
-                {mode === 'register' && 'Registo seguro com email e nome de utilizador único.'}
-                {mode === 'forgot' && 'Indique o email associado à sua conta.'}
+                {mode === 'register' && 'Registo seguro com email, nome completo e nome de utilizador único.'}
+                {mode === 'forgot' && 'Indique o email associado à sua conta para receber o link de recuperação.'}
+                {mode === 'reset' && 'Introduza a nova palavra-passe da sua conta TOBE.'}
               </p>
 
               <form onSubmit={handleSubmit} className="mt-6 space-y-4">
@@ -258,6 +301,8 @@ export const AuthPage: React.FC = () => {
                       <input
                         type="text"
                         required
+                        minLength={3}
+                        maxLength={30}
                         value={username}
                         onChange={(e) => setUsername(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, ''))}
                         placeholder="mariana_silva"
@@ -267,24 +312,28 @@ export const AuthPage: React.FC = () => {
                   </>
                 )}
 
-                <div>
-                  <label className="block text-xs font-medium text-[#748486] mb-1.5">Email</label>
-                  <div className="relative">
-                    <Mail className="w-4 h-4 text-[#748486] absolute left-3.5 top-3" />
-                    <input
-                      type="email"
-                      required
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      placeholder="nome@exemplo.com"
-                      className="w-full pl-10 pr-3.5 py-2.5 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-[#192A2C] text-sm focus:outline-none focus:ring-2 focus:ring-[#087E8B]"
-                    />
+                {mode !== 'reset' && (
+                  <div>
+                    <label className="block text-xs font-medium text-[#748486] mb-1.5">Email</label>
+                    <div className="relative">
+                      <Mail className="w-4 h-4 text-[#748486] absolute left-3.5 top-3" />
+                      <input
+                        type="email"
+                        required
+                        value={email}
+                        onChange={(e) => setEmail(e.target.value)}
+                        placeholder="nome@exemplo.com"
+                        className="w-full pl-10 pr-3.5 py-2.5 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-[#192A2C] text-sm focus:outline-none focus:ring-2 focus:ring-[#087E8B]"
+                      />
+                    </div>
                   </div>
-                </div>
+                )}
 
                 {mode !== 'forgot' && (
                   <div>
-                    <label className="block text-xs font-medium text-[#748486] mb-1.5">Palavra-passe</label>
+                    <label className="block text-xs font-medium text-[#748486] mb-1.5">
+                      {mode === 'reset' ? 'Nova palavra-passe' : 'Palavra-passe'}
+                    </label>
                     <div className="relative">
                       <KeyRound className="w-4 h-4 text-[#748486] absolute left-3.5 top-3" />
                       <input
@@ -308,6 +357,21 @@ export const AuthPage: React.FC = () => {
                   </div>
                 )}
 
+                {mode === 'reset' && (
+                  <div>
+                    <label className="block text-xs font-medium text-[#748486] mb-1.5">Confirmar palavra-passe</label>
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      required
+                      minLength={8}
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="Repita a nova palavra-passe"
+                      className="w-full px-3.5 py-2.5 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-[#192A2C] text-sm focus:outline-none focus:ring-2 focus:ring-[#087E8B]"
+                    />
+                  </div>
+                )}
+
                 {error && (
                   <div role="alert" className="p-3 rounded-lg bg-red-500/10 border border-red-500/20 text-xs font-medium text-red-600 dark:text-red-400">
                     {error}
@@ -322,7 +386,7 @@ export const AuthPage: React.FC = () => {
 
                 <button
                   type="submit"
-                  disabled={submitting}
+                  disabled={submitting || !config.supabaseConfigured}
                   className="w-full py-2.5 px-4 rounded-lg bg-[#087E8B] hover:bg-[#066974] disabled:opacity-60 text-white text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors"
                 >
                   <span>
@@ -332,17 +396,26 @@ export const AuthPage: React.FC = () => {
                         ? 'Entrar na TOBE'
                         : mode === 'register'
                           ? 'Criar conta'
-                          : 'Enviar instruções'}
+                          : mode === 'forgot'
+                            ? 'Enviar email de recuperação'
+                            : 'Guardar nova palavra-passe'}
                   </span>
                   <ArrowRight className="w-4 h-4" />
                 </button>
-              </form>
 
-              {config && !config.oauthConfigured && (
-                <p className="mt-6 text-[11px] text-[#748486] leading-relaxed border-t border-black/8 dark:border-white/8 pt-4">
-                  Fornecedores externos (Google/OAuth) ficam disponíveis quando configurados no painel do projeto Supabase.
-                </p>
-              )}
+                {mode === 'reset' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      clearPasswordRecovery();
+                      setMode('login');
+                    }}
+                    className="w-full py-2 text-xs text-[#748486] hover:underline"
+                  >
+                    Cancelar e voltar ao login
+                  </button>
+                )}
+              </form>
             </>
           )}
         </div>

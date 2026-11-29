@@ -26,8 +26,8 @@ const queryClient = new QueryClient({
 });
 
 const PrivateWorkspace: React.FC = () => {
-  const { user, isLoading } = useAuth();
-  const { connected, typingByConv, sendTyping } = useRealtime();
+  const { user, isLoading, isPasswordRecovery } = useAuth();
+  const { connected, typingByConv, onlineUserIds, sendTyping } = useRealtime();
 
   if (isLoading) {
     return (
@@ -37,16 +37,25 @@ const PrivateWorkspace: React.FC = () => {
     );
   }
 
-  if (!user) {
+  if (!user || isPasswordRecovery) {
     return <Navigate to="/" replace />;
   }
 
   return (
     <Routes>
       <Route element={<AppShell realtimeConnected={connected} />}>
-        <Route index element={<HomePage />} />
-        <Route path="chats" element={<ChatsPage typingByConv={typingByConv} sendTyping={sendTyping} />} />
-        <Route path="contacts" element={<ContactsPage />} />
+        <Route index element={<HomePage onlineUserIds={onlineUserIds} />} />
+        <Route
+          path="chats"
+          element={
+            <ChatsPage
+              typingByConv={typingByConv}
+              onlineUserIds={onlineUserIds}
+              sendTyping={sendTyping}
+            />
+          }
+        />
+        <Route path="contacts" element={<ContactsPage onlineUserIds={onlineUserIds} />} />
         <Route path="groups" element={<GroupsPage />} />
         <Route path="statuses" element={<StatusesPage />} />
         <Route path="calls" element={<CallsPage />} />
@@ -59,7 +68,7 @@ const PrivateWorkspace: React.FC = () => {
 };
 
 const PublicGate: React.FC = () => {
-  const { user, isLoading } = useAuth();
+  const { user, isLoading, isPasswordRecovery } = useAuth();
   if (isLoading) {
     return (
       <div className="min-h-dvh flex items-center justify-center bg-white dark:bg-[#101C1E] text-sm text-[#748486]">
@@ -67,7 +76,7 @@ const PublicGate: React.FC = () => {
       </div>
     );
   }
-  if (user) {
+  if (user && !isPasswordRecovery) {
     return <Navigate to="/app" replace />;
   }
   return <AuthPage />;

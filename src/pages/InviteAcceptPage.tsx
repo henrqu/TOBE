@@ -5,18 +5,7 @@ import { Check, ShieldCheck, X } from 'lucide-react';
 import { TobeLogo } from '../components/brand/TobeLogo';
 import { Avatar } from '../components/common/PrivateMedia';
 import { useAuth } from '../hooks/useAuth';
-import { apiRequest } from '../services/apiClient';
-
-interface InvitePreview {
-  invitationId: string;
-  label: string;
-  expiresAt: string;
-  inviter: {
-    fullName: string;
-    username: string;
-    avatarUrl: string | null;
-  };
-}
+import { acceptInvitationRecipient, getInvitationPreview } from '../services/supabaseData';
 
 export const InviteAcceptPage: React.FC = () => {
   const { token } = useParams<{ token: string }>();
@@ -29,7 +18,7 @@ export const InviteAcceptPage: React.FC = () => {
 
   const { data: preview, isLoading, error } = useQuery({
     queryKey: ['invite-preview', token],
-    queryFn: () => apiRequest<InvitePreview>(`/api/invitations/preview/${token}`),
+    queryFn: () => getInvitationPreview(token!),
     enabled: Boolean(user && token),
     retry: false,
   });
@@ -69,10 +58,7 @@ export const InviteAcceptPage: React.FC = () => {
     setSubmitting(true);
     setErrorMsg(null);
     try {
-      const res = await apiRequest<{ state: string }>('/api/invitations/accept', {
-        method: 'POST',
-        body: JSON.stringify({ token, decision }),
-      });
+      const res = await acceptInvitationRecipient(token, decision);
       queryClient.invalidateQueries({ queryKey: ['contact-requests'] });
       if (res.state === 'pending_initiator') {
         setStatusMsg('Pedido enviado. Aguarda agora a confirmação final de quem enviou o convite.');

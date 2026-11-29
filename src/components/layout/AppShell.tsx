@@ -17,8 +17,12 @@ import {
   UserPlus,
 } from 'lucide-react';
 import { useAuth } from '../../hooks/useAuth';
-import { apiRequest } from '../../services/apiClient';
-import type { ContactRequest, Conversation, NotificationItem } from '../../types/tobe';
+import {
+  fetchConversations,
+  fetchMyContactRequests,
+  fetchNotifications,
+  markAllNotificationsRead,
+} from '../../services/supabaseData';
 import { TobeLogo } from '../brand/TobeLogo';
 import { Avatar } from '../common/PrivateMedia';
 import { OfflineIndicator, PWAInstallButton } from '../common/PWAInstallButton';
@@ -35,25 +39,31 @@ export const AppShell: React.FC<AppShellProps> = ({ realtimeConnected }) => {
 
   const { data: conversations = [] } = useQuery({
     queryKey: ['conversations'],
-    queryFn: () => apiRequest<Conversation[]>('/api/conversations'),
+    queryFn: () => fetchConversations(user!.id),
+    enabled: Boolean(user),
   });
 
   const { data: requests = [] } = useQuery({
     queryKey: ['contact-requests'],
-    queryFn: () => apiRequest<ContactRequest[]>('/api/invitations/requests'),
+    queryFn: () => fetchMyContactRequests(user!.id),
+    enabled: Boolean(user),
   });
 
   const { data: notifications = [] } = useQuery({
     queryKey: ['notifications'],
-    queryFn: () => apiRequest<NotificationItem[]>('/api/notifications'),
+    queryFn: () => fetchNotifications(user!.id),
+    enabled: Boolean(user),
   });
 
   const unreadChats = conversations.reduce((acc, c) => acc + (c.unreadCount || 0), 0);
-  const pendingApprovals = requests.filter((r) => r.state === 'pending_initiator' && r.direction === 'incoming').length;
+  const pendingApprovals = requests.filter(
+    (r) => r.state === 'pending_initiator' && r.direction === 'outgoing',
+  ).length;
   const unreadNotifs = notifications.filter((n) => !n.isRead).length;
 
   const markAllRead = async () => {
-    await apiRequest('/api/notifications/read-all', { method: 'POST' });
+    if (!user) return;
+    await markAllNotificationsRead(user.id);
     queryClient.invalidateQueries({ queryKey: ['notifications'] });
   };
 
