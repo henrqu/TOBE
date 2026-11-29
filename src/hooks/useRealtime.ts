@@ -6,6 +6,7 @@ import { useAuth } from './useAuth';
 
 export function useRealtime() {
   const { user } = useAuth();
+  const userId = user?.id ?? null;
   const queryClient = useQueryClient();
   const channelRef = useRef<RealtimeChannel | null>(null);
   const [connected, setConnected] = useState(false);
@@ -15,14 +16,14 @@ export function useRealtime() {
 
   useEffect(() => {
     const supabase = getSupabaseClient();
-    if (!supabase || !user) {
+    if (!supabase || !userId) {
       setConnected(false);
       setOnlineUserIds(new Set());
       return;
     }
 
     const dbChannel = supabase
-      .channel(`tobe-db-${user.id}`)
+      .channel(`tobe-db-${userId}`)
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'messages' },
@@ -45,7 +46,7 @@ export function useRealtime() {
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'conversation_members', filter: `user_id=eq.${user.id}` },
+        { event: '*', schema: 'public', table: 'conversation_members', filter: `user_id=eq.${userId}` },
         () => {
           queryClient.invalidateQueries({ queryKey: ['conversations'] });
         },
@@ -61,7 +62,7 @@ export function useRealtime() {
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'contacts', filter: `user_id=eq.${user.id}` },
+        { event: '*', schema: 'public', table: 'contacts', filter: `user_id=eq.${userId}` },
         () => {
           queryClient.invalidateQueries({ queryKey: ['contacts'] });
           queryClient.invalidateQueries({ queryKey: ['conversations'] });
@@ -69,7 +70,7 @@ export function useRealtime() {
       )
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'notifications', filter: `user_id=eq.${user.id}` },
+        { event: '*', schema: 'public', table: 'notifications', filter: `user_id=eq.${userId}` },
         () => {
           queryClient.invalidateQueries({ queryKey: ['notifications'] });
         },
@@ -79,7 +80,7 @@ export function useRealtime() {
       });
 
     const presenceTypingChannel = supabase.channel('tobe-live-presence', {
-      config: { presence: { key: user.id } },
+      config: { presence: { key: userId } },
     });
 
     presenceTypingChannel
@@ -87,7 +88,7 @@ export function useRealtime() {
         const convId = payload?.conversationId as string | undefined;
         const typingUserId = payload?.userId as string | undefined;
         const isTyping = Boolean(payload?.isTyping);
-        if (!convId || !typingUserId || typingUserId === user.id) return;
+        if (!convId || !typingUserId || typingUserId === userId) return;
 
         const timerKey = `${convId}:${typingUserId}`;
         if (typingTimers.current[timerKey]) {
@@ -130,20 +131,20 @@ export function useRealtime() {
       channelRef.current = null;
       setConnected(false);
     };
-  }, [user, queryClient]);
+  }, [userId, queryClient]);
 
   const sendTyping = useCallback(
     (conversationId: string, isTyping: boolean) => {
-      if (!channelRef.current || !user) return;
+      if (!channelRef.current || !userId) return;
       channelRef.current
         .send({
           type: 'broadcast',
           event: 'typing',
-          payload: { conversationId, userId: user.id, isTyping },
+          payload: { conversationId, userId, isTyping },
         })
         .catch(() => null);
     },
-    [user],
+    [userId],
   );
 
   return { connected, typingByConv, onlineUserIds, sendTyping };

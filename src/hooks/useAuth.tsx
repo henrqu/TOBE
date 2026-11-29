@@ -6,6 +6,7 @@ import {
   getSupabaseClient,
   isSupabaseConfigured,
   supabaseConfigError,
+  supabaseInitError,
 } from '../services/supabaseClient';
 import {
   fetchMyProfile,
@@ -16,6 +17,8 @@ import {
 } from '../services/supabaseData';
 import type { AppConfigStatus, UserProfile } from '../types/tobe';
 
+const AUTH_INIT_TIMEOUT_MS = 8000;
+
 interface AuthContextValue {
   user: UserProfile | null;
   token: string | null;
@@ -24,6 +27,8 @@ interface AuthContextValue {
   authError: string | null;
   clearAuthError: () => void;
   isLoading: boolean;
+  loadingTimedOut: boolean;
+  retrySession: () => Promise<void>;
   isPasswordRecovery: boolean;
   clearPasswordRecovery: () => void;
   themeMode: 'light' | 'dark' | 'system';
@@ -208,15 +213,35 @@ function readUrlAuthState(): { errorMessage: string | null; isRecoveryLink: bool
   return { errorMessage: null, isRecoveryLink };
 }
 
+function clearRecoveryUrlParams() {
+  if (typeof window === 'undefined') return;
+  const searchParams = new URLSearchParams(window.location.search);
+  let changed = false;
+  for (const key of ['mode', 'type', 'code', 'token_hash']) {
+    if (searchParams.has(key)) {
+      searchParams.delete(key);
+      changed = true;
+    }
+  }
+  const cleanHash = window.location.hash.includes('type=recovery') ? '' : window.location.hash;
+  if (changed || cleanHash !== window.location.hash) {
+    const cleanSearch = searchParams.toString();
+    const nextUrl = `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ''}${cleanHash}`;
+    window.history.replaceState(null, '', nextUrl);
+  }
+}
+
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const queryClient = useQueryClient();
   const [user, setUser] = useState<UserProfile | null>(null);
   const [token, setTokenState] = useState<string | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadingTimedOut, setLoadingTimedOut] = useState(false);
   const [isPasswordRecovery, setIsPasswordRecovery] = useState(false);
   const [themeMode, setThemeModeState] = useState<'light' | 'dark' | 'system'>('light');
 
+  const hydratedUserIdRef = useRef<string | null>(null);
   const inflightHydrationRef = useRef<{
     key: string;
     promise: Promise<UserProfile>;
@@ -239,7 +264,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         await updateMyProfile(profile.id, { identityPublicKey: publicKeyB64 });
       }
     } catch {
-      // Non-blocking if WebCrypto is unavailable in current browser context
+      // Non-blocking if WebCrypto or IndexedDB is unavailable in current browser context
     }
   }, []);
 
@@ -250,6 +275,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     ) => {
       const targetUser = options?.authUser ?? session?.user;
       if (!session || !targetUser?.id) {
+        hydratedUserIdRef.current = null;
         setTokenState(null);
         setUser(null);
         return null;
@@ -263,10 +289,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const promise = (async () => {
         setTokenState(session.access_token);
         const profile = await fetchMyProfile(targetUser);
+        hydratedUserIdRef.current = profile.id;
         setUser(profile);
         setAuthError(null);
-        await syncE2EEKey(profile);
-        touchLastSeen(profile.id).catch(() => null);
+        // Run background syncs asynchronously so storage/network never blocks rendering or login
+        void syncE2EEKey(profile);
+        void touchLastSeen(profile.id).catch(() => null);
         return profile;
       })().finally(() => {
         if (inflightHydrationRef.current?.key === key) {
@@ -280,35 +308,42 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     [syncE2EEKey],
   );
 
-  useEffect(() => {
-    const { errorMessage, isRecoveryLink } = readUrlAuthState();
-    if (errorMessage) {
-      setAuthError(errorMessage);
-    }
-    if (isRecoveryLink) {
-      setIsPasswordRecovery(true);
-    }
+  const resolveInitialSession = useCallback(
+    async (isCancelled: () => boolean) => {
+      const supabase = getSupabaseClient();
+      if (!supabase) {
+        if (!isCancelled()) {
+          if (supabaseInitError) setAuthError(supabaseInitError);
+          setIsLoading(false);
+        }
+        return;
+      }
 
-    const supabase = getSupabaseClient();
-    if (!supabase) {
-      setIsLoading(false);
-      return;
-    }
+      setLoadingTimedOut(false);
+      let timeoutTriggered = false;
+      const timer = setTimeout(() => {
+        if (!isCancelled()) {
+          timeoutTriggered = true;
+          setLoadingTimedOut(true);
+          setAuthError(
+            'A inicialização da sessão demorou demasiado tempo. Verifique a sua ligação ou inicie sessão novamente.',
+          );
+          setIsLoading(false);
+        }
+      }, AUTH_INIT_TIMEOUT_MS);
 
-    let mounted = true;
+      try {
+        const { data, error } = await supabase.auth.getSession();
+        if (isCancelled() || timeoutTriggered) return;
 
-    supabase.auth
-      .getSession()
-      .then(async ({ data, error }) => {
-        if (!mounted) return;
         if (error) {
           setAuthError(mapAuthError(error).message);
           return;
         }
+
         if (data.session) {
-          // Validate cached session against Supabase Auth so deleted/invalidated accounts do not linger locally.
           const { data: userData, error: userError } = await supabase.auth.getUser();
-          if (!mounted) return;
+          if (isCancelled() || timeoutTriggered) return;
 
           if (userError || !userData.user?.id) {
             const errStatus = (userError as { status?: number } | null)?.status;
@@ -324,7 +359,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
             if (isInvalidSession || !userError) {
               await supabase.auth.signOut({ scope: 'local' }).catch(() => null);
-              if (mounted) {
+              if (!isCancelled()) {
+                hydratedUserIdRef.current = null;
                 setTokenState(null);
                 setUser(null);
               }
@@ -337,37 +373,74 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               authUser: userData.user ?? data.session.user,
             });
           } catch (err) {
-            if (mounted) {
+            if (!isCancelled()) {
+              hydratedUserIdRef.current = null;
               setTokenState(null);
               setUser(null);
               setAuthError(mapAuthError(err).message);
             }
           }
         }
-      })
-      .catch((err) => {
-        if (mounted) {
+      } catch (err) {
+        if (!isCancelled() && !timeoutTriggered) {
           setAuthError(mapAuthError(err).message);
         }
-      })
-      .finally(() => {
-        if (mounted) setIsLoading(false);
-      });
+      } finally {
+        clearTimeout(timer);
+        if (!isCancelled()) setIsLoading(false);
+      }
+    },
+    [hydrateFromSession],
+  );
+
+  useEffect(() => {
+    const { errorMessage, isRecoveryLink } = readUrlAuthState();
+    if (errorMessage) {
+      setAuthError(errorMessage);
+    }
+    if (isRecoveryLink) {
+      setIsPasswordRecovery(true);
+    }
+
+    const supabase = getSupabaseClient();
+    if (!supabase) {
+      if (supabaseInitError) setAuthError(supabaseInitError);
+      setIsLoading(false);
+      return;
+    }
+
+    let mounted = true;
+    void resolveInitialSession(() => !mounted);
 
     const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
       if (!mounted) return;
+      if (event === 'INITIAL_SESSION') {
+        return;
+      }
       if (event === 'PASSWORD_RECOVERY') {
         setIsPasswordRecovery(true);
       }
       if (event === 'SIGNED_OUT' || !session) {
+        hydratedUserIdRef.current = null;
         setTokenState(null);
         setUser(null);
         queryClient.clear();
         return;
       }
+      if (event === 'TOKEN_REFRESHED') {
+        setTokenState(session.access_token);
+        if (hydratedUserIdRef.current === session.user.id) {
+          return;
+        }
+      }
+      if (event === 'SIGNED_IN' && hydratedUserIdRef.current === session.user.id) {
+        setTokenState(session.access_token);
+        return;
+      }
       if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
-        hydrateFromSession(session).catch((err) => {
+        hydrateFromSession(session, { forceRefresh: event === 'USER_UPDATED' }).catch((err) => {
           if (mounted) {
+            hydratedUserIdRef.current = null;
             setTokenState(null);
             setUser(null);
             setAuthError(mapAuthError(err).message);
@@ -380,7 +453,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       mounted = false;
       sub.subscription.unsubscribe();
     };
-  }, [hydrateFromSession, queryClient]);
+  }, [hydrateFromSession, queryClient, resolveInitialSession]);
+
+  const retrySession = useCallback(async () => {
+    setAuthError(null);
+    setIsLoading(true);
+    await resolveInitialSession(() => false);
+  }, [resolveInitialSession]);
 
   const refreshProfile = useCallback(async () => {
     const supabase = getSupabaseClient();
@@ -388,8 +467,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const { data, error } = await supabase.auth.getUser();
     if (error || !data.user?.id) return;
     const profile = await fetchMyProfile(data.user);
+    hydratedUserIdRef.current = profile.id;
     setUser(profile);
-    await syncE2EEKey(profile);
+    void syncE2EEKey(profile);
   }, [syncE2EEKey]);
 
   const login = useCallback(
@@ -545,6 +625,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
     const { error } = await supabase.auth.updateUser({ password: newPassword });
     if (error) throw mapAuthError(error);
+    clearRecoveryUrlParams();
     setIsPasswordRecovery(false);
   }, []);
 
@@ -553,10 +634,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (supabase) {
       await supabase.auth.signOut().catch(() => null);
     }
+    hydratedUserIdRef.current = null;
     setTokenState(null);
     setUser(null);
     setAuthError(null);
     setIsPasswordRecovery(false);
+    clearRecoveryUrlParams();
     queryClient.clear();
   }, [queryClient]);
 
@@ -565,6 +648,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   const clearPasswordRecovery = useCallback(() => {
+    clearRecoveryUrlParams();
     setIsPasswordRecovery(false);
   }, []);
 
@@ -578,10 +662,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         user,
         token,
         config: APP_CONFIG_STATUS,
-        configError: supabaseConfigError,
+        configError: supabaseConfigError || supabaseInitError,
         authError,
         clearAuthError,
         isLoading,
+        loadingTimedOut,
+        retrySession,
         isPasswordRecovery,
         clearPasswordRecovery,
         themeMode,

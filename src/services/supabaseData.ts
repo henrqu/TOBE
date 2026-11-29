@@ -162,32 +162,55 @@ function extensionFromMime(mimeType: string, fallbackName = ''): string {
 // ---------------------------------------------------------------------------
 interface DbProfileRow {
   id: string;
-  username: string;
-  full_name: string;
-  avatar_url: string | null;
-  bio: string | null;
-  status_text: string | null;
-  identity_public_key: string | null;
-  is_platform_admin: boolean;
-  is_suspended: boolean;
-  last_seen_at: string;
-  created_at: string;
+  username?: string | null;
+  full_name?: string | null;
+  avatar_url?: string | null;
+  bio?: string | null;
+  status_text?: string | null;
+  identity_public_key?: string | null;
+  is_platform_admin?: boolean | null;
+  is_suspended?: boolean | null;
+  last_seen_at?: string | null;
+  created_at?: string | null;
+}
+
+function isMissingColumnError(error: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  const code = (error.code || '').toUpperCase();
+  const msg = (error.message || '').toLowerCase();
+  return (
+    code === '42703' ||
+    code === 'PGRST204' ||
+    (msg.includes('column') && msg.includes('does not exist')) ||
+    (msg.includes('could not find the') && msg.includes('column'))
+  );
 }
 
 function mapProfile(authUser: User, row: DbProfileRow): UserProfile {
+  const emailLocal = authUser.email?.split('@')[0] || 'utilizador';
+  const safeUsername =
+    typeof row.username === 'string' && row.username.trim()
+      ? row.username.trim()
+      : normalizeUsername(emailLocal, authUser.id);
+  const safeFullName =
+    typeof row.full_name === 'string' && row.full_name.trim()
+      ? row.full_name.trim()
+      : safeUsername;
+  const nowIso = new Date().toISOString();
+
   return {
-    id: row.id,
+    id: row.id || authUser.id,
     email: authUser.email || '',
     emailVerified: Boolean(authUser.email_confirmed_at),
-    username: row.username,
-    fullName: row.full_name,
-    avatarUrl: row.avatar_url,
+    username: safeUsername,
+    fullName: safeFullName,
+    avatarUrl: row.avatar_url ?? null,
     bio: row.bio ?? '',
     statusText: row.status_text ?? 'Disponível',
     identityPublicKey: row.identity_public_key ?? null,
     isPlatformAdmin: Boolean(row.is_platform_admin),
-    lastSeenAt: row.last_seen_at,
-    createdAt: row.created_at,
+    lastSeenAt: row.last_seen_at || nowIso,
+    createdAt: row.created_at || nowIso,
     settings: { ...DEFAULT_USER_SETTINGS },
     plan: { ...DEFAULT_PLAN_SUMMARY },
   };
@@ -210,20 +233,39 @@ export async function fetchMyProfile(authUser: User): Promise<UserProfile> {
   }
 
   let row: DbProfileRow | null = null;
+  let useWildcardSelect = false;
 
   for (let attempt = 0; attempt < PROFILE_FETCH_RETRIES; attempt += 1) {
-    const { data, error } = await supabase
-      .from('profiles')
-      .select(PROFILE_SELECT_COLUMNS)
-      .eq('id', authUser.id)
-      .maybeSingle();
+    const queryResult = useWildcardSelect
+      ? await supabase.from('profiles').select('*').eq('id', authUser.id).maybeSingle()
+      : await supabase
+          .from('profiles')
+          .select(PROFILE_SELECT_COLUMNS)
+          .eq('id', authUser.id)
+          .maybeSingle();
 
-    if (error) {
-      throw new Error(error.message || 'Erro ao carregar perfil.');
+    if (queryResult.error) {
+      if (!useWildcardSelect && isMissingColumnError(queryResult.error)) {
+        useWildcardSelect = true;
+        const fallback = await supabase
+          .from('profiles')
+          .select('*')
+          .eq('id', authUser.id)
+          .maybeSingle();
+        if (fallback.error) {
+          throw new Error(fallback.error.message || 'Erro ao carregar perfil.');
+        }
+        if (fallback.data) {
+          row = fallback.data as DbProfileRow;
+          break;
+        }
+      } else {
+        throw new Error(queryResult.error.message || 'Erro ao carregar perfil.');
+      }
     }
 
-    if (data) {
-      row = data as DbProfileRow;
+    if (queryResult.data) {
+      row = queryResult.data as DbProfileRow;
       break;
     }
 
@@ -514,13 +556,31 @@ export async function fetchMyContacts(
   if (!contactRows || contactRows.length === 0) return [];
 
   const peerIds = contactRows.map((c) => c.contact_user_id);
-  const { data: profiles, error: profError } = await supabase
+  let profilesData: DbProfileRow[] | null = null;
+
+  const profRes = await supabase
     .from('profiles')
     .select('id, username, full_name, avatar_url, bio, status_text, identity_public_key, last_seen_at')
     .in('id', peerIds);
 
-  if (profError) throw new Error(profError.message || 'Erro ao carregar perfis de contactos.');
-  const profileMap = new Map((profiles || []).map((p) => [p.id, p]));
+  if (profRes.error) {
+    if (isMissingColumnError(profRes.error)) {
+      const fallbackRes = await supabase
+        .from('profiles')
+        .select('*')
+        .in('id', peerIds);
+      if (fallbackRes.error) {
+        throw new Error(fallbackRes.error.message || 'Erro ao carregar perfis de contactos.');
+      }
+      profilesData = (fallbackRes.data || []) as DbProfileRow[];
+    } else {
+      throw new Error(profRes.error.message || 'Erro ao carregar perfis de contactos.');
+    }
+  } else {
+    profilesData = (profRes.data || []) as DbProfileRow[];
+  }
+
+  const profileMap = new Map((profilesData || []).map((p) => [p.id, p]));
 
   const result: Contact[] = [];
   for (const row of contactRows) {
@@ -528,16 +588,16 @@ export async function fetchMyContacts(
     if (!p) continue;
     result.push({
       id: p.id,
-      username: p.username,
-      fullName: p.full_name,
+      username: p.username || 'utilizador',
+      fullName: p.full_name || p.username || 'Utilizador',
       nickname: row.nickname,
-      avatarUrl: p.avatar_url,
+      avatarUrl: p.avatar_url ?? null,
       bio: p.bio ?? '',
       statusText: p.status_text ?? 'Disponível',
       identityPublicKey: p.identity_public_key ?? null,
       isFavorite: Boolean(row.is_favorite),
       online: Boolean(onlineUserIds?.has(p.id) || isRecentlySeen(p.last_seen_at)),
-      lastSeenAt: p.last_seen_at,
+      lastSeenAt: p.last_seen_at || row.created_at,
       connectedAt: row.created_at,
     });
   }
@@ -639,25 +699,20 @@ export async function fetchConversations(
     new Set(allMemberRows.map((m) => m.user_id).filter((id) => id !== userId)),
   );
 
-  const profileMap = new Map<
-    string,
-    {
-      id: string;
-      username: string;
-      full_name: string;
-      avatar_url: string | null;
-      status_text: string | null;
-      identity_public_key: string | null;
-      last_seen_at: string;
-    }
-  >();
+  const profileMap = new Map<string, DbProfileRow>();
 
   if (otherUserIds.length > 0) {
-    const { data: profiles } = await supabase
+    const convProfRes = await supabase
       .from('profiles')
       .select('id, username, full_name, avatar_url, status_text, identity_public_key, last_seen_at')
       .in('id', otherUserIds);
-    for (const p of profiles || []) {
+
+    let convProfiles = convProfRes.data as DbProfileRow[] | null;
+    if (convProfRes.error && isMissingColumnError(convProfRes.error)) {
+      const fallback = await supabase.from('profiles').select('*').in('id', otherUserIds);
+      convProfiles = (fallback.data || []) as DbProfileRow[];
+    }
+    for (const p of convProfiles || []) {
       profileMap.set(p.id, p);
     }
   }
@@ -720,15 +775,15 @@ export async function fetchConversations(
       peer: peerProfile
         ? {
             id: peerProfile.id,
-            username: peerProfile.username,
-            fullName: peerProfile.full_name,
-            avatarUrl: peerProfile.avatar_url,
+            username: peerProfile.username || 'utilizador',
+            fullName: peerProfile.full_name || peerProfile.username || 'Contacto',
+            avatarUrl: peerProfile.avatar_url ?? null,
             statusText: peerProfile.status_text ?? 'Disponível',
             identityPublicKey: peerProfile.identity_public_key ?? null,
             online: Boolean(
               onlineUserIds?.has(peerProfile.id) || isRecentlySeen(peerProfile.last_seen_at),
             ),
-            lastSeenAt: peerProfile.last_seen_at,
+            lastSeenAt: peerProfile.last_seen_at || c.created_at,
           }
         : null,
       group: null,

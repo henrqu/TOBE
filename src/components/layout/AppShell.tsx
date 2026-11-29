@@ -24,6 +24,7 @@ import {
   markAllNotificationsRead,
 } from '../../services/supabaseData';
 import { TobeLogo } from '../brand/TobeLogo';
+import { ErrorBoundary } from '../common/ErrorBoundary';
 import { Avatar } from '../common/PrivateMedia';
 import { OfflineIndicator, PWAInstallButton } from '../common/PWAInstallButton';
 
@@ -254,7 +255,9 @@ export const AppShell: React.FC<AppShellProps> = ({ realtimeConnected }) => {
 
         {/* Scrollable / Workspace Outlet */}
         <main className="flex-1 min-h-0 overflow-y-auto pb-16 md:pb-0">
-          <Outlet />
+          <ErrorBoundary>
+            <Outlet />
+          </ErrorBoundary>
         </main>
 
         {/* Mobile Bottom Tab Bar */}

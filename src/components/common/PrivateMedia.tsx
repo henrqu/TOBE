@@ -51,7 +51,8 @@ const SIZE_CLASSES = {
 
 export const Avatar: React.FC<AvatarProps> = ({ name, src, size = 'md', online }) => {
   const resolved = usePrivateMediaSrc(src);
-  const initials = name
+  const safeName = typeof name === 'string' && name.trim() ? name.trim() : 'T';
+  const initials = safeName
     .split(/\s+/)
     .filter(Boolean)
     .slice(0, 2)
