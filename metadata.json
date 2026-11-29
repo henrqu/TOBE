@@ -1,0 +1,6 @@
+{
+  "name": "TOBE",
+  "description": "Private Communication Platform — Be closer. Be together. Be TOBE.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": []
+}
