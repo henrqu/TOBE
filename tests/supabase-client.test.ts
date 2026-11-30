@@ -236,3 +236,33 @@ test('Groups, Statuses, Avatar cleanup, Chat controls, and Realtime listeners ar
     assert.match(realtimeSrc, new RegExp(`table:\\s*'${tbl}'`), `Missing realtime listener for ${tbl}`);
   }
 });
+
+test('Invite validation previews via get_invitation_preview without accepting or clearing the link', () => {
+  const invitesPage = fs.readFileSync(path.resolve(process.cwd(), 'src/pages/InvitesPage.tsx'), 'utf8');
+  const inviteAcceptPage = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/pages/InviteAcceptPage.tsx'),
+    'utf8',
+  );
+
+  // InvitesPage validation step must call getInvitationPreview and never acceptInvitationRecipient
+  const validateStart = invitesPage.indexOf('const validateManualInvite');
+  const respondStart = invitesPage.indexOf('const respondManualInvite');
+  assert.ok(validateStart >= 0 && respondStart > validateStart);
+  const validateBody = invitesPage.slice(validateStart, respondStart);
+
+  assert.match(validateBody, /getInvitationPreview\s*\(/);
+  assert.equal(validateBody.includes('acceptInvitationRecipient'), false);
+  assert.equal(validateBody.includes("setManualToken('')"), false);
+
+  // Explicit Aceitar / Rejeitar actions must pass 'accept' / 'reject'
+  assert.match(invitesPage, /Validar convite/);
+  assert.match(invitesPage, /onClick=\{\(\)\s*=>\s*respondManualInvite\('accept'\)\}/);
+  assert.match(invitesPage, /onClick=\{\(\)\s*=>\s*respondManualInvite\('reject'\)\}/);
+
+  // InviteAcceptPage must preview first and only accept/reject on button clicks
+  assert.match(inviteAcceptPage, /getInvitationPreview\s*\(/);
+  assert.match(inviteAcceptPage, /refetchOnWindowFocus:\s*false/);
+  assert.match(inviteAcceptPage, /onClick=\{\(\)\s*=>\s*respond\('accept'\)\}/);
+  assert.match(inviteAcceptPage, /onClick=\{\(\)\s*=>\s*respond\('reject'\)\}/);
+});
+

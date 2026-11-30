@@ -14,13 +14,14 @@ export const InviteAcceptPage: React.FC = () => {
   const queryClient = useQueryClient();
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState(false);
+  const [submittingDecision, setSubmittingDecision] = useState<'accept' | 'reject' | null>(null);
 
   const { data: preview, isLoading, error } = useQuery({
     queryKey: ['invite-preview', token],
     queryFn: () => getInvitationPreview(token!),
     enabled: Boolean(user && token),
     retry: false,
+    refetchOnWindowFocus: false,
   });
 
   if (!user) {
@@ -54,21 +55,27 @@ export const InviteAcceptPage: React.FC = () => {
   }
 
   const respond = async (decision: 'accept' | 'reject') => {
-    if (!token) return;
-    setSubmitting(true);
+    if (!token || submittingDecision) return;
+    setSubmittingDecision(decision);
     setErrorMsg(null);
     try {
       const res = await acceptInvitationRecipient(token, decision);
       queryClient.invalidateQueries({ queryKey: ['contact-requests'] });
+      queryClient.invalidateQueries({ queryKey: ['invitations'] });
       if (res.state === 'pending_initiator') {
         setStatusMsg('Pedido enviado. Aguarda agora a confirmação final de quem enviou o convite.');
       } else {
-        setStatusMsg('Convite recusado.');
+        setStatusMsg('Convite rejeitado.');
       }
     } catch (err: unknown) {
-      setErrorMsg((err as Error).message || 'Não foi possível processar o convite.');
+      const msg = (err as Error).message || 'Não foi possível processar o convite.';
+      setErrorMsg(
+        /convite já utilizado/i.test(msg)
+          ? 'Este convite já foi aceite ou atingiu o limite de utilizações.'
+          : msg,
+      );
     } finally {
-      setSubmitting(false);
+      setSubmittingDecision(null);
     }
   };
 
@@ -79,16 +86,29 @@ export const InviteAcceptPage: React.FC = () => {
 
         {isLoading && <p className="text-sm text-[#748486]">A validar convite privado...</p>}
 
-        {error && (
+        {error && !statusMsg && (
           <div className="space-y-4">
-            <p className="text-sm text-red-600 dark:text-red-400">{(error as Error).message}</p>
-            <button
-              type="button"
-              onClick={() => navigate('/app')}
-              className="w-full py-2.5 rounded-lg bg-[#087E8B] text-white text-sm font-medium"
-            >
-              Voltar ao início
-            </button>
+            <p className="text-sm text-red-600 dark:text-red-400">
+              {/convite já utilizado/i.test((error as Error).message)
+                ? 'Este convite já foi aceite ou atingiu o limite de utilizações.'
+                : (error as Error).message}
+            </p>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => navigate('/app/invites')}
+                className="flex-1 py-2.5 rounded-lg border border-black/10 dark:border-white/10 text-sm font-medium hover:bg-black/5 dark:hover:bg-white/5"
+              >
+                Ver convites
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate('/app')}
+                className="flex-1 py-2.5 rounded-lg bg-[#087E8B] text-white text-sm font-medium hover:bg-[#066974]"
+              >
+                Voltar ao início
+              </button>
+            </div>
           </div>
         )}
 
@@ -115,21 +135,21 @@ export const InviteAcceptPage: React.FC = () => {
             <div className="flex gap-3">
               <button
                 type="button"
-                disabled={submitting}
+                disabled={submittingDecision !== null}
                 onClick={() => respond('accept')}
-                className="flex-1 py-2.5 px-4 rounded-lg bg-[#087E8B] hover:bg-[#066974] text-white text-sm font-medium inline-flex items-center justify-center gap-1.5"
+                className="flex-1 py-2.5 px-4 rounded-lg bg-[#087E8B] hover:bg-[#066974] disabled:opacity-60 text-white text-sm font-medium inline-flex items-center justify-center gap-1.5"
               >
                 <Check className="w-4 h-4" />
-                Aceitar ligação
+                {submittingDecision === 'accept' ? 'A aceitar...' : 'Aceitar'}
               </button>
               <button
                 type="button"
-                disabled={submitting}
+                disabled={submittingDecision !== null}
                 onClick={() => respond('reject')}
-                className="py-2.5 px-4 rounded-lg border border-black/10 dark:border-white/10 text-sm font-medium inline-flex items-center justify-center gap-1.5 hover:bg-black/5 dark:hover:bg-white/5"
+                className="py-2.5 px-4 rounded-lg border border-black/10 dark:border-white/10 disabled:opacity-60 text-sm font-medium inline-flex items-center justify-center gap-1.5 hover:bg-black/5 dark:hover:bg-white/5"
               >
                 <X className="w-4 h-4" />
-                Rejeitar
+                {submittingDecision === 'reject' ? 'A rejeitar...' : 'Rejeitar'}
               </button>
             </div>
           </>

@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, Copy, Link2, Plus, Share2, Trash2, X } from 'lucide-react';
+import { Check, Copy, Link2, Plus, Share2, ShieldCheck, Trash2, X } from 'lucide-react';
 import { Avatar } from '../components/common/PrivateMedia';
 import { useAuth } from '../hooks/useAuth';
 import {
@@ -9,7 +9,9 @@ import {
   createInvitation,
   fetchMyContactRequests,
   fetchMyInvitations,
+  getInvitationPreview,
   revokeInvitation,
+  type InvitePreviewResult,
 } from '../services/supabaseData';
 import type { ContactRequest } from '../types/tobe';
 
@@ -22,6 +24,25 @@ const STATE_LABELS: Record<ContactRequest['state'], string> = {
   revoked: 'Revogado',
 };
 
+function extractInviteToken(input: string): string {
+  const trimmed = input.trim();
+  if (!trimmed) return '';
+  if (trimmed.includes('/invite/')) {
+    const tokenPart = trimmed.split('/invite/').pop() || '';
+    return tokenPart.split(/[?#]/)[0].replace(/\/+$/, '').trim();
+  }
+  return trimmed.replace(/\/+$/, '').trim();
+}
+
+function formatInviteErrorMessage(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : '';
+  if (!raw) return fallback;
+  if (/convite já utilizado/i.test(raw)) {
+    return 'Este convite já foi aceite ou atingiu o limite de utilizações.';
+  }
+  return raw;
+}
+
 export const InvitesPage: React.FC = () => {
   const { user } = useAuth();
   const queryClient = useQueryClient();
@@ -32,6 +53,14 @@ export const InvitesPage: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [creatingInvite, setCreatingInvite] = useState(false);
   const [manualToken, setManualToken] = useState('');
+  const [validatingInvite, setValidatingInvite] = useState(false);
+  const [respondingInvite, setRespondingInvite] = useState<'accept' | 'reject' | null>(null);
+  const [validatedInvite, setValidatedInvite] = useState<{
+    token: string;
+    preview: InvitePreviewResult;
+  } | null>(null);
+  const [manualInviteError, setManualInviteError] = useState<string | null>(null);
+  const [manualInviteStatus, setManualInviteStatus] = useState<string | null>(null);
 
   const { data: invites = [] } = useQuery({
     queryKey: ['invitations'],
@@ -88,20 +117,50 @@ export const InvitesPage: React.FC = () => {
     }
   };
 
-  const acceptManualToken = async (e: React.FormEvent) => {
+  const validateManualInvite = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError(null);
-    const cleaned = manualToken.includes('/invite/')
-      ? manualToken.split('/invite/').pop()?.split(/[?#]/)[0] || ''
-      : manualToken.trim();
-    if (!cleaned) return;
+    if (validatingInvite || respondingInvite) return;
+    setManualInviteError(null);
+    setManualInviteStatus(null);
+    setValidatedInvite(null);
+
+    const cleaned = extractInviteToken(manualToken);
+    if (!cleaned) {
+      setManualInviteError('Cole um link ou código de convite válido.');
+      return;
+    }
+
+    setValidatingInvite(true);
     try {
-      await acceptInvitationRecipient(cleaned, 'accept');
-      setManualToken('');
+      const preview = await getInvitationPreview(cleaned);
+      setValidatedInvite({ token: cleaned, preview });
+    } catch (err: unknown) {
+      setManualInviteError(formatInviteErrorMessage(err, 'Convite inválido ou expirado.'));
+    } finally {
+      setValidatingInvite(false);
+    }
+  };
+
+  const respondManualInvite = async (decision: 'accept' | 'reject') => {
+    if (!validatedInvite || respondingInvite) return;
+    setManualInviteError(null);
+    setRespondingInvite(decision);
+    try {
+      const res = await acceptInvitationRecipient(validatedInvite.token, decision);
       queryClient.invalidateQueries({ queryKey: ['contact-requests'] });
       queryClient.invalidateQueries({ queryKey: ['invitations'] });
+      setValidatedInvite(null);
+      if (res.state === 'pending_initiator') {
+        setManualInviteStatus(
+          `Convite aceite. ${validatedInvite.preview.inviter.fullName} recebeu o pedido e aguarda confirmação final.`,
+        );
+      } else {
+        setManualInviteStatus('Convite rejeitado.');
+      }
     } catch (err: unknown) {
-      setError((err as Error).message || 'Convite inválido.');
+      setManualInviteError(formatInviteErrorMessage(err, 'Não foi possível responder ao convite.'));
+    } finally {
+      setRespondingInvite(null);
     }
   };
 
@@ -199,29 +258,92 @@ export const InvitesPage: React.FC = () => {
           )}
         </form>
 
-        {/* Accept Invite Token Manually */}
+        {/* Validate and Respond to Invite Token Manually */}
         <form
-          onSubmit={acceptManualToken}
+          onSubmit={validateManualInvite}
           className="p-6 rounded-xl border border-black/8 dark:border-white/8 bg-[#F4F7F7] dark:bg-[#192A2C] space-y-4 flex flex-col justify-between"
         >
           <div className="space-y-3">
             <h2 className="font-display text-base font-semibold">Recebeu um convite?</h2>
             <p className="text-xs text-[#748486] leading-relaxed">
-              Abra o link recebido ou cole o link/código abaixo para enviar o seu pedido de aceitação ao remetente.
+              Cole o link ou código recebido abaixo para validar os dados do remetente antes de aceitar ou rejeitar.
             </p>
             <input
               type="text"
               value={manualToken}
-              onChange={(e) => setManualToken(e.target.value)}
+              onChange={(e) => {
+                setManualToken(e.target.value);
+                setValidatedInvite(null);
+                setManualInviteError(null);
+                setManualInviteStatus(null);
+              }}
               placeholder="Cole o link https://.../invite/..."
               className="w-full px-3.5 py-2.5 rounded-lg border border-black/12 dark:border-white/12 bg-white dark:bg-[#101C1E] text-sm"
             />
+
+            {manualInviteError && (
+              <p className="text-xs font-medium text-red-600 dark:text-red-400">{manualInviteError}</p>
+            )}
+
+            {manualInviteStatus && (
+              <p className="text-xs font-medium text-[#087E8B] dark:text-[#42B8B0]">{manualInviteStatus}</p>
+            )}
+
+            {validatedInvite && (
+              <div className="p-4 rounded-lg bg-white dark:bg-[#101C1E] border border-[#087E8B]/25 space-y-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <Avatar
+                    name={validatedInvite.preview.inviter.fullName}
+                    src={validatedInvite.preview.inviter.avatarUrl}
+                    size="md"
+                  />
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold truncate">{validatedInvite.preview.inviter.fullName}</p>
+                    <p className="text-xs text-[#748486] truncate">@{validatedInvite.preview.inviter.username}</p>
+                    {validatedInvite.preview.label && (
+                      <p className="text-xs text-[#087E8B] dark:text-[#42B8B0] truncate mt-0.5">
+                        {validatedInvite.preview.label}
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-start gap-2 text-xs text-[#748486]">
+                  <ShieldCheck className="w-4 h-4 text-[#087E8B] dark:text-[#42B8B0] shrink-0 mt-0.5" />
+                  <span>
+                    Válido até {new Date(validatedInvite.preview.expiresAt).toLocaleString()}. A ligação só fica ativa após confirmação mútua.
+                  </span>
+                </div>
+
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    disabled={respondingInvite !== null}
+                    onClick={() => respondManualInvite('accept')}
+                    className="flex-1 py-2 px-3 rounded-lg bg-[#087E8B] hover:bg-[#066974] disabled:opacity-60 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    {respondingInvite === 'accept' ? 'A aceitar...' : 'Aceitar'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={respondingInvite !== null}
+                    onClick={() => respondManualInvite('reject')}
+                    className="py-2 px-3 rounded-lg border border-black/10 dark:border-white/10 disabled:opacity-60 text-xs font-medium inline-flex items-center justify-center gap-1.5 hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    {respondingInvite === 'reject' ? 'A rejeitar...' : 'Rejeitar'}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
           <button
             type="submit"
-            className="w-full py-2.5 px-4 rounded-lg border border-[#087E8B] text-[#087E8B] dark:text-[#42B8B0] dark:border-[#42B8B0] hover:bg-[#087E8B] hover:text-white text-sm font-medium transition-colors"
+            disabled={validatingInvite || respondingInvite !== null}
+            className="w-full py-2.5 px-4 rounded-lg border border-[#087E8B] text-[#087E8B] dark:text-[#42B8B0] dark:border-[#42B8B0] hover:bg-[#087E8B] hover:text-white disabled:opacity-60 text-sm font-medium transition-colors"
           >
-            Validar e aceitar convite
+            {validatingInvite ? 'A validar convite...' : 'Validar convite'}
           </button>
         </form>
       </div>
