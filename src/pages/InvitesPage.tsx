@@ -34,13 +34,13 @@ export const InvitesPage: React.FC = () => {
   const [manualToken, setManualToken] = useState('');
 
   const { data: invites = [] } = useQuery({
-    queryKey: ['invitations', user?.id],
+    queryKey: ['invitations'],
     queryFn: () => fetchMyInvitations(),
     enabled: Boolean(user),
   });
 
   const { data: requests = [] } = useQuery({
-    queryKey: ['contact-requests', user?.id],
+    queryKey: ['contact-requests'],
     queryFn: () => fetchMyContactRequests(user!.id),
     enabled: Boolean(user),
   });
@@ -99,6 +99,7 @@ export const InvitesPage: React.FC = () => {
       await acceptInvitationRecipient(cleaned, 'accept');
       setManualToken('');
       queryClient.invalidateQueries({ queryKey: ['contact-requests'] });
+      queryClient.invalidateQueries({ queryKey: ['invitations'] });
     } catch (err: unknown) {
       setError((err as Error).message || 'Convite inválido.');
     }

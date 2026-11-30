@@ -5,10 +5,29 @@ import test from 'node:test';
 import { mapAuthError } from '../src/hooks/useAuth.tsx';
 import { isValidSupabaseUrl } from '../src/services/supabaseClient.ts';
 import {
+  cleanupExpiredStatuses,
+  createGroup,
+  createStatus,
+  deleteStatus,
+  fetchMyGroupInvitations,
+  fetchMyGroups,
+  fetchStatusesFeed,
   generateInviteToken,
   hashInviteToken,
+  inviteToGroup,
+  leaveGroup,
   normalizeUsername,
   parseStorageRef,
+  recordStatusView,
+  removeGroupMember,
+  removeMyAvatar,
+  respondGroupInvitation,
+  setConversationArchived,
+  setConversationMuted,
+  setGroupMuted,
+  toggleMessageReaction,
+  updateGroup,
+  updateGroupMemberRole,
 } from '../src/services/supabaseData.ts';
 
 function walkFiles(dir: string): string[] {
@@ -42,6 +61,14 @@ test('Storage path parsing and username normalization', () => {
   assert.deepEqual(parseStorageRef('/tobe-chat-media/conv-1/u1/doc.pdf'), {
     bucket: 'tobe-chat-media',
     path: 'conv-1/u1/doc.pdf',
+  });
+  assert.deepEqual(parseStorageRef('tobe-status-media/user-1/story.mp4'), {
+    bucket: 'tobe-status-media',
+    path: 'user-1/story.mp4',
+  });
+  assert.deepEqual(parseStorageRef('tobe-group-media/grp-1/u1/photo.webp'), {
+    bucket: 'tobe-group-media',
+    path: 'grp-1/u1/photo.webp',
   });
   assert.equal(parseStorageRef('https://example.com/a.png'), null);
 
@@ -156,4 +183,56 @@ test('createInvitation verifies session and auth.getUser() and sets inviter_id/c
     false,
     'Must not log token_hash value',
   );
+});
+
+test('Groups, Statuses, Avatar cleanup, Chat controls, and Realtime listeners are wired in frontend', () => {
+  for (const fn of [
+    removeMyAvatar,
+    setConversationMuted,
+    setConversationArchived,
+    toggleMessageReaction,
+    fetchMyGroups,
+    fetchMyGroupInvitations,
+    createGroup,
+    updateGroup,
+    inviteToGroup,
+    respondGroupInvitation,
+    updateGroupMemberRole,
+    removeGroupMember,
+    leaveGroup,
+    setGroupMuted,
+    fetchStatusesFeed,
+    createStatus,
+    recordStatusView,
+    deleteStatus,
+    cleanupExpiredStatuses,
+  ]) {
+    assert.equal(typeof fn, 'function');
+  }
+
+  const groupsPage = fs.readFileSync(path.resolve(process.cwd(), 'src/pages/GroupsPage.tsx'), 'utf8');
+  const statusesPage = fs.readFileSync(path.resolve(process.cwd(), 'src/pages/StatusesPage.tsx'), 'utf8');
+  assert.equal(groupsPage.includes('Funcionalidade pendente de migração'), false);
+  assert.equal(statusesPage.includes('Funcionalidade pendente de migração'), false);
+
+  const realtimeSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/hooks/useRealtime.ts'), 'utf8');
+  for (const tbl of [
+    'messages',
+    'message_reactions',
+    'message_receipts',
+    'conversations',
+    'conversation_members',
+    'contact_requests',
+    'contacts',
+    'blocked_users',
+    'groups',
+    'group_members',
+    'group_invitations',
+    'statuses',
+    'status_views',
+    'notifications',
+    'profiles',
+  ]) {
+    assert.match(realtimeSrc, new RegExp(`table:\\s*'${tbl}'`), `Missing realtime listener for ${tbl}`);
+  }
 });

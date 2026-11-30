@@ -97,6 +97,7 @@ export interface Conversation {
   id: string;
   kind: 'direct' | 'group';
   isMuted: boolean;
+  isArchived?: boolean;
   isBlocked: boolean;
   lastMessageAt: string | null;
   unreadCount: number;
@@ -193,6 +194,22 @@ export interface GroupMember {
   avatarUrl: string | null;
 }
 
+export interface GroupInvitationItem {
+  id: string;
+  groupId: string;
+  groupName: string;
+  groupDescription: string;
+  groupAvatarUrl: string | null;
+  groupCategory: GroupItem['category'];
+  inviterId: string;
+  inviterName: string;
+  inviterUsername: string;
+  inviterAvatarUrl: string | null;
+  status: 'pending' | 'accepted' | 'rejected' | 'revoked' | 'expired';
+  expiresAt: string;
+  createdAt: string;
+}
+
 export interface StatusItem {
   id: string;
   userId: string;
@@ -204,13 +221,18 @@ export interface StatusItem {
   mediaUrl: string | null;
   backgroundColor: string;
   privacyMode: 'all_contacts' | 'selected_contacts' | 'exclude_contacts';
+  allowedContactIds?: string[];
+  excludedContactIds?: string[];
   expiresAt: string;
   createdAt: string;
   viewsCount: number;
+  isViewedByMe?: boolean;
+  myReaction?: string | null;
   views: Array<{
     viewerId: string;
     fullName: string;
     username: string;
+    avatarUrl?: string | null;
     reaction: string | null;
     viewedAt: string;
   }>;

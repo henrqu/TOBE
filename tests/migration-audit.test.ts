@@ -4,10 +4,17 @@ import path from 'node:path';
 import test from 'node:test';
 
 const migrationPath = path.resolve(process.cwd(), 'supabase/initial_migration_revised.sql');
+const m0011Path = path.resolve(process.cwd(), 'supabase/migrations/0011_consolidate_core_invitations_messaging.sql');
+const m0012Path = path.resolve(process.cwd(), 'supabase/migrations/0012_groups_statuses_and_notifications.sql');
+const m0013Path = path.resolve(process.cwd(), 'supabase/migrations/0013_storage_buckets_and_realtime.sql');
 const sqlTestPath = path.resolve(process.cwd(), 'tests/supabase_security_14_scenarios.sql');
 const supabaseDataPath = path.resolve(process.cwd(), 'src/services/supabaseData.ts');
 
 const migrationSql = fs.readFileSync(migrationPath, 'utf8');
+const m0011Sql = fs.readFileSync(m0011Path, 'utf8');
+const m0012Sql = fs.readFileSync(m0012Path, 'utf8');
+const m0013Sql = fs.readFileSync(m0013Path, 'utf8');
+const fullMigrationChainSql = [migrationSql, m0011Sql, m0012Sql, m0013Sql].join('\n');
 const scenariosSql = fs.readFileSync(sqlTestPath, 'utf8');
 const supabaseDataTs = fs.readFileSync(supabaseDataPath, 'utf8');
 
@@ -158,18 +165,20 @@ test('accept_invitation_recipient only increments uses_count on accept, never on
   );
 });
 
-test('Frontend supabaseData.ts RPC names match hardened public RPCs in initial_migration_revised.sql', () => {
-  const rpcMatches = Array.from(supabaseDataTs.matchAll(/supabase\.rpc\(\s*'([a-z0-9_]+)'/g)).map((m) => m[1]);
-  assert.ok(rpcMatches.length >= 8, 'Expected at least 8 RPC invocations in supabaseData.ts');
+test('Frontend supabaseData.ts RPC names match hardened public RPCs across the consolidated migration chain', () => {
+  const rpcMatches = Array.from(
+    new Set(Array.from(supabaseDataTs.matchAll(/supabase\.rpc\(\s*'([a-z0-9_]+)'/g)).map((m) => m[1])),
+  );
+  assert.ok(rpcMatches.length >= 20, 'Expected at least 20 distinct RPC invocations in supabaseData.ts');
 
   for (const rpcName of rpcMatches) {
     assert.match(
-      migrationSql,
+      fullMigrationChainSql,
       new RegExp(`CREATE OR REPLACE FUNCTION public\\.${rpcName}\\(`),
-      `Frontend RPC ${rpcName} missing from initial_migration_revised.sql`,
+      `Frontend RPC ${rpcName} missing from consolidated SQL migration chain`,
     );
     assert.match(
-      migrationSql,
+      fullMigrationChainSql,
       new RegExp(`GRANT EXECUTE ON FUNCTION public\\.${rpcName}\\([^)]*\\) TO authenticated;`),
       `Frontend RPC ${rpcName} not granted to authenticated`,
     );
@@ -230,26 +239,30 @@ test('Migration 0010_fix_get_invitation_preview.sql is secure, idempotent, read-
   );
   assert.match(fixSql, /NOTIFY pgrst, 'reload schema';/);
 
-  // Validates auth, SHA-256 hash, expiry, revocation, uses_count, blocks, and contacts
+  // Validates auth, SHA-256 hash, expiry, revocation, uses_count, invitee_id/email, blocks, and contacts
   assert.match(fixSql, /auth\.uid\(\)/);
   assert.match(fixSql, /\^\[a-f0-9\]\{64\}\$/);
   assert.match(fixSql, /revoked_at/);
   assert.match(fixSql, /expires_at/);
   assert.match(fixSql, /uses_count/);
   assert.match(fixSql, /max_uses/);
-  assert.match(fixSql, /COALESCE\([\s\S]*?creator_id[\s\S]*?inviter_id/);
+  assert.match(fixSql, /COALESCE\([\s\S]*?inviter_id[\s\S]*?creator_id/);
+  assert.match(fixSql, /invitee_email/);
+  assert.match(fixSql, /pg_catalog\.lower\(pg_catalog\.btrim\(/);
+  assert.match(fixSql, /auth\.jwt\(\)->>'email'/);
 
   // Read-only preview: never auto-accepts, never modifies data, never alters unrelated RLS/tables
   assert.doesNotMatch(fixSql, /\b(INSERT INTO|UPDATE public\.|DELETE FROM)\b/i);
   assert.doesNotMatch(fixSql, /\b(CREATE POLICY|DROP POLICY|ALTER TABLE)\b/i);
 
-  // Does not expose private creator fields
+  // Does not expose private creator fields in output or profile query
   for (const privateField of [
     'is_platform_admin',
     'identity_public_key',
     'last_seen_at',
     'p\\.bio',
-    'email',
+    'p\\.email',
+    'inviter_email',
   ]) {
     assert.doesNotMatch(fixSql, new RegExp(privateField));
   }
@@ -274,3 +287,155 @@ test('Mutual-approval RPCs accept_invitation_recipient and confirm_invitation_in
     /CREATE OR REPLACE FUNCTION public\.confirm_invitation_initiator\(p_request_id UUID, p_approve BOOLEAN\)\s*RETURNS TEXT/,
   );
 });
+
+test('Migration 0011 reconciles inviter_id/creator_id, is_archived, receipt RLS, auth.uid() wrappers, column grants, and private message notifications', () => {
+  assert.match(m0011Sql, /CREATE OR REPLACE FUNCTION private\.sync_invitation_owner_columns\(/);
+  assert.match(m0011Sql, /ADD COLUMN IF NOT EXISTS is_archived BOOLEAN NOT NULL DEFAULT FALSE/);
+  assert.match(m0011Sql, /GRANT UPDATE \(is_muted, muted_until, is_archived, last_read_at\) ON public\.conversation_members TO authenticated;/);
+  assert.match(m0011Sql, /CREATE OR REPLACE FUNCTION private\.notify_new_message\(/);
+  assert.doesNotMatch(
+    m0011Sql.match(/CREATE OR REPLACE FUNCTION private\.notify_new_message[\s\S]*?\$\$;/i)?.[0] || '',
+    /NEW\.body|NEW\.encrypted_payload/,
+    'Message notifications must never leak message body or encrypted payload',
+  );
+  assert.match(
+    m0011Sql,
+    /CREATE POLICY "receipts_own_write" ON public\.message_receipts[\s\S]*?private\.am_i_conversation_member\(m\.conversation_id\)/,
+  );
+  assert.match(m0011Sql, /REVOKE ALL ON FUNCTION public\.mark_conversation_read_tx\(UUID\) FROM PUBLIC, anon, authenticated;/);
+  assert.match(m0011Sql, /REVOKE ALL ON FUNCTION public\.mark_notifications_read_tx\(UUID\[\]\) FROM PUBLIC, anon, authenticated;/);
+
+  // Arbitrary-UUID internal helpers revoked from authenticated; auth.uid()-pinned wrappers granted
+  for (const fn of [
+    'is_user_suspended\\(UUID\\)',
+    'is_platform_admin\\(UUID\\)',
+    'is_blocked_between\\(UUID, UUID\\)',
+    'are_contacts\\(UUID, UUID\\)',
+    'is_conversation_member\\(UUID, UUID\\)',
+    'shares_conversation\\(UUID, UUID\\)',
+    'has_pending_request_with\\(UUID, UUID\\)',
+  ]) {
+    assert.match(m0011Sql, new RegExp(`REVOKE ALL ON FUNCTION private\\.${fn} FROM PUBLIC, anon, authenticated;`));
+    assert.doesNotMatch(m0011Sql, new RegExp(`GRANT EXECUTE ON FUNCTION private\\.${fn} TO authenticated;`));
+  }
+  for (const wrapper of [
+    'am_i_suspended\\(\\)',
+    'am_i_platform_admin\\(\\)',
+    'am_i_blocked_with\\(UUID\\)',
+    'is_my_contact\\(UUID\\)',
+    'am_i_conversation_member\\(UUID\\)',
+    'shares_conversation_with_me\\(UUID\\)',
+    'has_pending_request_with_me\\(UUID\\)',
+  ]) {
+    assert.match(m0011Sql, new RegExp(`GRANT EXECUTE ON FUNCTION private\\.${wrapper} TO authenticated;`));
+  }
+
+  // Trigger deduplication on auth.users (including legacy on_auth_user_created_tobe)
+  assert.match(m0011Sql, /DROP TRIGGER IF EXISTS on_auth_user_created_tobe ON auth\.users;/);
+  assert.match(m0011Sql, /t\.tgrelid = 'auth\.users'::regclass/);
+  assert.match(m0011Sql, /CREATE TRIGGER on_auth_user_created\s+AFTER INSERT ON auth\.users\s+FOR EACH ROW EXECUTE FUNCTION private\.handle_new_user\(\);/);
+
+  // Legacy permissive RLS sweep preserving service roles & hardened admin select on profiles
+  assert.match(m0011Sql, /FROM pg_policies\s+WHERE schemaname = 'public'\s+AND tablename = ANY\(v_target_tables\)/);
+  assert.match(m0011Sql, /CREATE OR REPLACE FUNCTION private\.is_platform_admin\(p_user_id UUID\)/);
+  assert.match(m0011Sql, /CREATE POLICY "profiles_admin_select" ON public\.profiles/);
+  assert.match(m0011Sql, /private\.shares_group_with_me\(uuid\)/);
+
+  // Column-level SELECT on profiles omitting email
+  const profileGrantSelect = m0011Sql.match(/GRANT SELECT \([\s\S]*?\) ON public\.profiles TO authenticated;/)?.[0] || '';
+  assert.ok(profileGrantSelect.length > 0, 'Expected explicit column-level GRANT SELECT on public.profiles');
+  assert.doesNotMatch(profileGrantSelect, /\bemail\b/);
+
+  // Existing table compatibility & strict column privileges
+  assert.match(m0011Sql, /ALTER TABLE public\.profiles ALTER COLUMN email DROP NOT NULL;/);
+  assert.match(m0011Sql, /ALTER TABLE public\.invitations ALTER COLUMN token DROP NOT NULL;/);
+  assert.match(m0011Sql, /GRANT UPDATE \(label, revoked_at\) ON public\.invitations TO authenticated;/);
+  assert.match(m0011Sql, /GRANT UPDATE \(status, delivered_at, read_at\) ON public\.message_receipts TO authenticated;/);
+  assert.match(m0011Sql, /CREATE TRIGGER trg_message_receipts_protect_immutable/);
+  assert.match(m0011Sql, /legacy_internal_fns TEXT\[\]/);
+});
+
+test('Migration 0012 secures Private Groups and strict 24h Ephemeral Statuses with auth.uid() wrappers', () => {
+  for (const tbl of ['groups', 'group_members', 'group_invitations', 'statuses', 'status_views']) {
+    assert.match(m0012Sql, new RegExp(`CREATE TABLE IF NOT EXISTS public\\.${tbl}\\b`));
+    assert.match(m0012Sql, new RegExp(`ALTER TABLE public\\.${tbl} ENABLE ROW LEVEL SECURITY;`));
+  }
+  for (const fn of ['is_group_member', 'is_group_admin', 'is_group_owner', 'shares_group', 'can_view_status']) {
+    assert.match(m0012Sql, new RegExp(`CREATE OR REPLACE FUNCTION private\\.${fn}\\(`));
+    assert.match(m0012Sql, new RegExp(`REVOKE ALL ON FUNCTION private\\.${fn}\\([^)]*\\) FROM PUBLIC, anon, authenticated;`));
+    assert.doesNotMatch(m0012Sql, new RegExp(`GRANT EXECUTE ON FUNCTION private\\.${fn}\\([^)]*\\) TO authenticated;`));
+  }
+  for (const wrapper of ['am_i_group_member', 'am_i_group_admin', 'shares_group_with_me', 'can_i_view_status']) {
+    assert.match(m0012Sql, new RegExp(`CREATE OR REPLACE FUNCTION private\\.${wrapper}\\(`));
+    assert.match(m0012Sql, new RegExp(`GRANT EXECUTE ON FUNCTION private\\.${wrapper}\\([^)]*\\) TO authenticated;`));
+  }
+  assert.match(m0012Sql, /CREATE POLICY "profiles_select_authorized"[\s\S]*?private\.shares_group_with_me\(id\)/);
+  assert.match(m0012Sql, /CREATE POLICY "statuses_owner_insert"[\s\S]*?expires_at <= NOW\(\) \+ INTERVAL '24 hours'/);
+  assert.match(m0012Sql, /ADD CONSTRAINT statuses_expiry_max_24h CHECK \(expires_at <= created_at \+ INTERVAL '24 hours'\)/);
+  assert.match(m0012Sql, /CREATE OR REPLACE FUNCTION public\.close_group_tx\(p_group_id UUID\)/);
+  assert.match(m0012Sql, /CREATE TABLE IF NOT EXISTS private\.orphaned_storage_objects/);
+  assert.match(m0012Sql, /CREATE OR REPLACE FUNCTION public\.record_status_view_tx\(p_status_id UUID, p_reaction TEXT DEFAULT NULL\)/);
+  assert.match(m0012Sql, /CREATE OR REPLACE FUNCTION public\.cleanup_expired_statuses_tx\(\)/);
+});
+
+test('Migration 0013 enforces 4 private storage buckets, AS RESTRICTIVE barriers, and selective Realtime REPLICA IDENTITY', () => {
+  for (const bucket of ['tobe-avatars', 'tobe-chat-media', 'tobe-status-media', 'tobe-group-media']) {
+    assert.match(m0013Sql, new RegExp(`\\('${bucket}', '${bucket}', FALSE,`), `Bucket ${bucket} must be private`);
+  }
+  assert.match(m0013Sql, /COALESCE\(storage\.buckets\.file_size_limit, EXCLUDED\.file_size_limit\)/);
+  assert.match(m0013Sql, /REVOKE ALL ON FUNCTION private\.can_view_avatar\(UUID, UUID\) FROM PUBLIC, anon, authenticated;/);
+  assert.doesNotMatch(m0013Sql, /GRANT EXECUTE ON FUNCTION private\.can_view_avatar\(UUID, UUID\) TO authenticated;/);
+  assert.match(m0013Sql, /GRANT EXECUTE ON FUNCTION private\.can_i_view_avatar\(UUID\) TO authenticated;/);
+  assert.match(m0013Sql, /GRANT EXECUTE ON FUNCTION private\.can_i_upload_chat_media\(UUID\) TO authenticated;/);
+
+  for (const pol of [
+    'tobe_buckets_restrictive_anon_select',
+    'tobe_buckets_restrictive_anon_insert',
+    'tobe_buckets_restrictive_anon_update',
+    'tobe_buckets_restrictive_anon_delete',
+    'tobe_buckets_restrictive_select',
+    'tobe_buckets_restrictive_insert',
+    'tobe_buckets_restrictive_update',
+    'tobe_buckets_restrictive_delete',
+  ]) {
+    assert.match(m0013Sql, new RegExp(`CREATE POLICY "${pol}" ON storage\\.objects[\\s\\S]*?AS RESTRICTIVE`));
+  }
+  assert.match(m0013Sql, /GRANT EXECUTE ON FUNCTION private\.can_i_view_status_media\(TEXT\) TO authenticated;/);
+  assert.match(m0013Sql, /CREATE POLICY "tobe_group_media_insert_admin" ON storage\.objects/);
+  assert.match(m0013Sql, /s\.expires_at > NOW\(\)[\s\S]*?CREATE POLICY "tobe_status_media_select_authorized" ON storage\.objects[\s\S]*?private\.can_i_view_status_media\(name\)/);
+
+  const fullBlock = m0013Sql.match(/v_full_tables TEXT\[\] := ARRAY\[([\s\S]*?)\];/)?.[1] || '';
+  const defaultBlock = m0013Sql.match(/v_default_tables TEXT\[\] := ARRAY\[([\s\S]*?)\];/)?.[1] || '';
+  for (const tbl of ['conversation_members', 'contacts', 'messages', 'group_members', 'notifications']) {
+    assert.match(fullBlock, new RegExp(`'${tbl}'`), `Expected ${tbl} in REPLICA IDENTITY FULL list`);
+  }
+  for (const tbl of [
+    'profiles',
+    'contact_requests',
+    'blocked_users',
+    'conversations',
+    'message_reactions',
+    'message_receipts',
+    'groups',
+    'group_invitations',
+    'statuses',
+    'status_views',
+  ]) {
+    assert.match(defaultBlock, new RegExp(`'${tbl}'`), `Expected ${tbl} in REPLICA IDENTITY DEFAULT list`);
+  }
+});
+
+test('Remote pre-migration diagnostic SQL is strictly read-only', () => {
+  const diagPath = path.resolve(process.cwd(), 'supabase/diagnostics/remote_pre_migration_audit.sql');
+  const diagSql = fs.readFileSync(diagPath, 'utf8');
+  const sanitized = diagSql.replace(/--.*$/gm, '').replace(/'[^']*'/g, "''");
+  assert.doesNotMatch(
+    sanitized,
+    /\b(INSERT|UPDATE|DELETE|ALTER|DROP|CREATE|TRUNCATE|GRANT|REVOKE|EXECUTE|DO)\b/i,
+    'Remote diagnostic SQL must contain only read-only SELECT statements',
+  );
+  assert.match(diagSql, /pg_policies/);
+  assert.match(diagSql, /storage\.buckets/);
+  assert.match(diagSql, /supabase_realtime/);
+});
+

@@ -20,8 +20,10 @@ import { useAuth } from '../../hooks/useAuth';
 import {
   fetchConversations,
   fetchMyContactRequests,
+  fetchMyGroupInvitations,
   fetchNotifications,
   markAllNotificationsRead,
+  markNotificationRead,
 } from '../../services/supabaseData';
 import { TobeLogo } from '../brand/TobeLogo';
 import { ErrorBoundary } from '../common/ErrorBoundary';
@@ -50,16 +52,26 @@ export const AppShell: React.FC<AppShellProps> = ({ realtimeConnected }) => {
     enabled: Boolean(user),
   });
 
+  const { data: groupInvites = [] } = useQuery({
+    queryKey: ['group-invitations'],
+    queryFn: () => fetchMyGroupInvitations(),
+    enabled: Boolean(user),
+  });
+
   const { data: notifications = [] } = useQuery({
     queryKey: ['notifications'],
     queryFn: () => fetchNotifications(user!.id),
     enabled: Boolean(user),
   });
 
-  const unreadChats = conversations.reduce((acc, c) => acc + (c.unreadCount || 0), 0);
+  const unreadChats = conversations.reduce(
+    (acc, c) => acc + (c.isArchived ? 0 : c.unreadCount || 0),
+    0,
+  );
   const pendingApprovals = requests.filter(
     (r) => r.state === 'pending_initiator' && r.direction === 'outgoing',
   ).length;
+  const pendingGroupInvites = groupInvites.filter((gi) => gi.status === 'pending').length;
   const unreadNotifs = notifications.filter((n) => !n.isRead).length;
 
   const markAllRead = async () => {
@@ -68,11 +80,28 @@ export const AppShell: React.FC<AppShellProps> = ({ realtimeConnected }) => {
     queryClient.invalidateQueries({ queryKey: ['notifications'] });
   };
 
+  const handleNotificationClick = async (n: (typeof notifications)[number]) => {
+    setNotifOpen(false);
+    if (!n.isRead) {
+      await markNotificationRead(n.id).catch(() => null);
+      queryClient.invalidateQueries({ queryKey: ['notifications'] });
+    }
+    if (n.kind === 'contact_request') {
+      navigate('/app/invites');
+    } else if (n.kind === 'group_invite') {
+      navigate('/app/groups');
+    } else if (n.kind === 'status_view') {
+      navigate('/app/statuses');
+    } else if (n.kind === 'message' || n.kind === 'invite_accepted' || n.kind === 'group_join') {
+      navigate(n.referenceId ? `/app/chats?c=${n.referenceId}` : '/app/chats');
+    }
+  };
+
   const desktopNav = [
     { to: '/app', label: 'Início', icon: Home, end: true },
     { to: '/app/chats', label: 'Conversas', icon: MessageSquare, badge: unreadChats },
     { to: '/app/contacts', label: 'Contactos', icon: Users },
-    { to: '/app/groups', label: 'Grupos', icon: UserPlus },
+    { to: '/app/groups', label: 'Grupos', icon: UserPlus, badge: pendingGroupInvites },
     { to: '/app/statuses', label: 'Estados', icon: CircleDot },
     { to: '/app/calls', label: 'Chamadas', icon: Phone },
     { to: '/app/invites', label: 'Convites', icon: Link2, badge: pendingApprovals },
@@ -82,7 +111,7 @@ export const AppShell: React.FC<AppShellProps> = ({ realtimeConnected }) => {
   const mobileNav = [
     { to: '/app/chats', label: 'Conversas', icon: MessageSquare, badge: unreadChats },
     { to: '/app/contacts', label: 'Contactos', icon: Users },
-    { to: '/app/groups', label: 'Grupos', icon: UserPlus },
+    { to: '/app/groups', label: 'Grupos', icon: UserPlus, badge: pendingGroupInvites },
     { to: '/app/statuses', label: 'Estados', icon: CircleDot },
     { to: '/app/settings', label: 'Perfil', icon: Settings },
   ];
@@ -230,13 +259,7 @@ export const AppShell: React.FC<AppShellProps> = ({ realtimeConnected }) => {
                         <button
                           key={n.id}
                           type="button"
-                          onClick={() => {
-                            setNotifOpen(false);
-                            if (n.kind === 'contact_request') navigate('/app/invites');
-                            else if (n.kind === 'message' || n.kind === 'invite_accepted' || n.kind === 'group_join') {
-                              navigate('/app/chats');
-                            }
-                          }}
+                          onClick={() => handleNotificationClick(n)}
                           className={`w-full text-left px-4 py-3 hover:bg-[#F4F7F7] dark:hover:bg-white/5 transition-colors ${
                             !n.isRead ? 'bg-[#087E8B]/5 dark:bg-[#42B8B0]/8' : ''
                           }`}

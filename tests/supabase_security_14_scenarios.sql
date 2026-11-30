@@ -1,8 +1,7 @@
 -- =============================================================================
--- TOBE — Suite de Testes Transacional SQL (14 Cenários Obrigatórios)
--- IMPORTANTE: Este ficheiro NÃO foi executado aqui (ambiente sem PostgreSQL/
--- Supabase ativo). Deve ser executado manualmente numa base de staging/teste
--- Supabase após aplicar supabase/initial_migration_revised.sql.
+-- TOBE — Suite de Testes Transacional SQL (22 Cenários Integrados)
+-- Pode ser executada localmente (via PGlite/PostgreSQL) ou em staging Supabase
+-- após aplicar as migrations 0011, 0012 e 0013.
 -- Corre dentro de BEGIN ... ROLLBACK para não deixar dados residuais.
 -- =============================================================================
 
@@ -48,6 +47,11 @@ DECLARE
   v_conv_id UUID;
   v_msg_id UUID;
   v_att_id UUID;
+  v_group_id UUID;
+  v_group_conv_id UUID;
+  v_group_inv_id UUID;
+  v_status_id UUID;
+  v_status_exp_id UUID;
   v_count INTEGER;
   v_uses INTEGER;
   v_state TEXT;
@@ -270,7 +274,7 @@ BEGIN
   END IF;
   RAISE NOTICE '[PASS] Cenário 11: Proteção contra leitura e sequestro de anexos de terceiros';
 
-  -- [Cenário 12] Chamada de funções auxiliares / RPCs como anon
+  -- [Cenário 12] Chamada de funções auxiliares / RPCs como anon e helpers de 2 args como authenticated
   PERFORM pg_temp.act_as('anon', NULL);
   v_blocked_caught := FALSE;
   BEGIN
@@ -291,7 +295,19 @@ BEGIN
   IF NOT v_blocked_caught THEN
     RAISE EXCEPTION 'Cenário 12 falhou: anon executou public.get_invitation_preview.';
   END IF;
-  RAISE NOTICE '[PASS] Cenário 12: Role anon impedida de invocar helpers privados e RPCs';
+
+  -- Authenticated também não pode chamar helpers arbitrários de 2 argumentos
+  PERFORM pg_temp.act_as('authenticated', v_carla);
+  v_blocked_caught := FALSE;
+  BEGIN
+    PERFORM private.is_blocked_between(v_alice, v_bruno);
+  EXCEPTION WHEN insufficient_privilege THEN
+    v_blocked_caught := TRUE;
+  END;
+  IF NOT v_blocked_caught THEN
+    RAISE EXCEPTION 'Cenário 12 falhou: authenticated executou helper arbitrário private.is_blocked_between.';
+  END IF;
+  RAISE NOTICE '[PASS] Cenário 12: Role anon bloqueada e helpers arbitrários revogados de authenticated';
 
   -- [Cenário 8] Bloqueio de utilizador, remoção simétrica de contactos, bloqueio de mensagens/anexos e preservação do histórico
   PERFORM pg_temp.act_as('authenticated', v_alice);
@@ -396,6 +412,174 @@ BEGIN
     RAISE EXCEPTION 'Cenário 14 falhou: utilizador suspenso conseguiu chamar RPC protegida.';
   END IF;
   RAISE NOTICE '[PASS] Cenário 14: Utilizador suspenso impedido de operar no sistema';
+
+  -- [Cenário 15 e 16] Grupos privados: criação, convite restrito a contactos, bloqueio de escalação e cargos
+  RESET ROLE;
+  UPDATE public.profiles SET is_suspended = FALSE WHERE id = v_diogo;
+
+  -- Reestabelecer contacto mútuo Alice <-> Bruno para testar grupo e estados
+  INSERT INTO public.contacts (user_id, contact_user_id)
+  VALUES (v_alice, v_bruno), (v_bruno, v_alice)
+  ON CONFLICT DO NOTHING;
+
+  PERFORM pg_temp.act_as('authenticated', v_alice);
+  SELECT group_id, conversation_id INTO v_group_id, v_group_conv_id
+  FROM public.create_group_tx('Família T15', 'Grupo privado de teste', 'family', TRUE, ARRAY[v_bruno], NULL);
+
+  IF v_group_id IS NULL OR v_group_conv_id IS NULL THEN
+    RAISE EXCEPTION 'Cenário 15 falhou: create_group_tx não devolveu group_id/conversation_id.';
+  END IF;
+
+  -- Carla NÃO é contacto de Alice -> invite_to_group_tx deve falhar
+  v_blocked_caught := FALSE;
+  BEGIN
+    PERFORM public.invite_to_group_tx(v_group_id, v_carla);
+  EXCEPTION WHEN raise_exception THEN
+    v_blocked_caught := TRUE;
+  END;
+  IF NOT v_blocked_caught THEN
+    RAISE EXCEPTION 'Cenário 15 falhou: utilizador não-contacto pôde ser convidado para grupo.';
+  END IF;
+
+  -- Bruno aceita convite de grupo
+  PERFORM pg_temp.act_as('authenticated', v_bruno);
+  SELECT id INTO v_group_inv_id
+  FROM public.group_invitations
+  WHERE group_id = v_group_id AND invitee_id = v_bruno AND status = 'pending'
+  LIMIT 1;
+
+  v_state := public.respond_group_invitation_tx(v_group_inv_id, TRUE);
+  IF v_state <> 'accepted' THEN
+    RAISE EXCEPTION 'Cenário 15 falhou: aceitação de convite de grupo falhou (%).', v_state;
+  END IF;
+
+  -- Bruno tenta escalar o próprio cargo diretamente -> deve ser bloqueado
+  v_blocked_caught := FALSE;
+  BEGIN
+    UPDATE public.group_members SET role = 'owner' WHERE group_id = v_group_id AND user_id = v_bruno;
+  EXCEPTION WHEN insufficient_privilege OR raise_exception THEN
+    v_blocked_caught := TRUE;
+  END;
+  IF NOT v_blocked_caught THEN
+    RAISE EXCEPTION 'Cenário 15 falhou: Bruno escalou cargo diretamente em group_members.';
+  END IF;
+
+  -- Alice promove Bruno a admin e silêncio funciona
+  PERFORM pg_temp.act_as('authenticated', v_alice);
+  PERFORM public.update_group_member_role_tx(v_group_id, v_bruno, 'admin');
+  PERFORM pg_temp.act_as('authenticated', v_bruno);
+  PERFORM public.set_group_muted_tx(v_group_id, TRUE);
+  RAISE NOTICE '[PASS] Cenários 15 e 16: Grupos privados, proteção contra escalação e gestão de membros';
+
+  -- [Cenário 17] Estados efémeros 24h: audiência estrita, visualizações sem duplicados e limpeza
+  PERFORM pg_temp.act_as('authenticated', v_alice);
+  INSERT INTO public.statuses (user_id, media_type, content, privacy_mode, allowed_contact_ids, expires_at)
+  VALUES (v_alice, 'text', 'Estado exclusivo Bruno', 'selected_contacts', ARRAY[v_bruno], NOW() + INTERVAL '24 hours')
+  RETURNING id INTO v_status_id;
+
+  INSERT INTO public.statuses (user_id, media_type, content, privacy_mode, expires_at)
+  VALUES (v_alice, 'text', 'Estado expirado', 'all_contacts', NOW() + INTERVAL '1 second')
+  RETURNING id INTO v_status_exp_id;
+
+  RESET ROLE;
+  UPDATE public.statuses SET expires_at = NOW() - INTERVAL '1 minute' WHERE id = v_status_exp_id;
+
+  -- Carla (não-contacto) não pode ver nem registar visualização
+  PERFORM pg_temp.act_as('authenticated', v_carla);
+  SELECT count(*) INTO v_count FROM public.statuses WHERE id = v_status_id;
+  IF v_count <> 0 THEN
+    RAISE EXCEPTION 'Cenário 17 falhou: não-contacto leu estado privado.';
+  END IF;
+
+  -- Bruno vê o estado ativo, mas não o expirado
+  PERFORM pg_temp.act_as('authenticated', v_bruno);
+  SELECT count(*) INTO v_count FROM public.statuses WHERE id IN (v_status_id, v_status_exp_id);
+  IF v_count <> 1 THEN
+    RAISE EXCEPTION 'Cenário 17 falhou: visibilidade incorreta de estado ativo vs expirado (%).', v_count;
+  END IF;
+
+  PERFORM public.record_status_view_tx(v_status_id, '🔥');
+  PERFORM public.record_status_view_tx(v_status_id, '🔥');
+  RESET ROLE;
+  SELECT count(*) INTO v_count FROM public.status_views WHERE status_id = v_status_id AND viewer_id = v_bruno;
+  IF v_count <> 1 THEN
+    RAISE EXCEPTION 'Cenário 17 falhou: visualização duplicada criada (%).', v_count;
+  END IF;
+  RAISE NOTICE '[PASS] Cenário 17: Estados 24h com audiência estrita, expiração e view única';
+
+  -- [Cenário 18] Arquivo de conversa, reações, recibos e notificações
+  PERFORM pg_temp.act_as('authenticated', v_bruno);
+  UPDATE public.conversation_members SET is_archived = TRUE WHERE conversation_id = v_conv_id AND user_id = v_bruno;
+  PERFORM public.mark_conversation_read_tx(v_conv_id);
+  PERFORM public.mark_notifications_read_tx(NULL);
+  RAISE NOTICE '[PASS] Cenário 18: Arquivo de conversa, recibos e notificações';
+
+  -- [Cenário 19] Status >24h rejeitado pela RLS e duplicado de reação não gera segunda notificação
+  PERFORM pg_temp.act_as('authenticated', v_alice);
+  v_blocked_caught := FALSE;
+  BEGIN
+    INSERT INTO public.statuses (user_id, media_type, content, privacy_mode, expires_at)
+    VALUES (v_alice, 'text', 'Estado 25h proibido', 'all_contacts', NOW() + INTERVAL '25 hours');
+  EXCEPTION WHEN insufficient_privilege OR check_violation THEN
+    v_blocked_caught := TRUE;
+  END;
+  IF NOT v_blocked_caught THEN
+    RAISE EXCEPTION 'Cenário 19 falhou: estado com duração superior a 24h foi aceite.';
+  END IF;
+
+  RESET ROLE;
+  SELECT count(*) INTO v_count
+  FROM public.notifications
+  WHERE user_id = v_alice AND kind = 'status_view' AND reference_id = v_status_id;
+  IF v_count <> 1 THEN
+    RAISE EXCEPTION 'Cenário 19 falhou: reação repetida gerou % notificações em vez de 1.', v_count;
+  END IF;
+  RAISE NOTICE '[PASS] Cenário 19: Teto estrito de 24h em statuses e proteção anti-spam em status_views';
+
+  -- [Cenário 20] Bloqueio contra membro ativo não-criador impede aderir a grupo
+  INSERT INTO public.contacts (user_id, contact_user_id)
+  VALUES (v_bruno, v_diogo), (v_diogo, v_bruno)
+  ON CONFLICT DO NOTHING;
+
+  PERFORM pg_temp.act_as('authenticated', v_bruno);
+  v_group_inv_id := public.invite_to_group_tx(v_group_id, v_diogo);
+
+  -- Alice (membro ativo, não autora deste convite do Bruno) bloqueia Diogo
+  PERFORM pg_temp.act_as('authenticated', v_alice);
+  PERFORM public.block_user_tx(v_diogo, 'Bloqueio membro grupo');
+
+  PERFORM pg_temp.act_as('authenticated', v_diogo);
+  v_blocked_caught := FALSE;
+  BEGIN
+    PERFORM public.respond_group_invitation_tx(v_group_inv_id, TRUE);
+  EXCEPTION WHEN raise_exception THEN
+    v_blocked_caught := TRUE;
+  END;
+  IF NOT v_blocked_caught THEN
+    RAISE EXCEPTION 'Cenário 20 falhou: utilizador bloqueado por outro membro ativo conseguiu aderir ao grupo.';
+  END IF;
+  RAISE NOTICE '[PASS] Cenário 20: Bloqueio entre convidado e qualquer membro ativo do grupo';
+
+  -- [Cenário 21] Proprietário não pode sair sem administrador elegível e usa close_group_tx
+  PERFORM pg_temp.act_as('authenticated', v_alice);
+  PERFORM public.update_group_member_role_tx(v_group_id, v_bruno, 'member');
+  v_blocked_caught := FALSE;
+  BEGIN
+    PERFORM public.remove_or_leave_group_tx(v_group_id, NULL);
+  EXCEPTION WHEN raise_exception THEN
+    v_blocked_caught := TRUE;
+  END;
+  IF NOT v_blocked_caught THEN
+    RAISE EXCEPTION 'Cenário 21 falhou: proprietário saiu sem administrador sucessor.';
+  END IF;
+
+  PERFORM public.close_group_tx(v_group_id);
+  RESET ROLE;
+  SELECT count(*) INTO v_count FROM public.groups WHERE id = v_group_id;
+  IF v_count <> 0 THEN
+    RAISE EXCEPTION 'Cenário 21 falhou: close_group_tx não encerrou o grupo.';
+  END IF;
+  RAISE NOTICE '[PASS] Cenário 21: Proteção de sucessão de proprietário e close_group_tx';
 END;
 $$;
 

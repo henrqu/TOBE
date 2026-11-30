@@ -34,7 +34,24 @@ export function useRealtime() {
           if (convId) {
             queryClient.invalidateQueries({ queryKey: ['messages', convId] });
             queryClient.invalidateQueries({ queryKey: ['conversation-files', convId] });
+          } else {
+            queryClient.invalidateQueries({ queryKey: ['messages'] });
           }
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'message_reactions' },
+        () => {
+          queryClient.invalidateQueries({ queryKey: ['messages'] });
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'message_receipts' },
+        () => {
+          queryClient.invalidateQueries({ queryKey: ['messages'] });
+          queryClient.invalidateQueries({ queryKey: ['conversations'] });
         },
       )
       .on(
@@ -49,6 +66,7 @@ export function useRealtime() {
         { event: '*', schema: 'public', table: 'conversation_members', filter: `user_id=eq.${userId}` },
         () => {
           queryClient.invalidateQueries({ queryKey: ['conversations'] });
+          queryClient.invalidateQueries({ queryKey: ['groups'] });
         },
       )
       .on(
@@ -56,6 +74,7 @@ export function useRealtime() {
         { event: '*', schema: 'public', table: 'contact_requests' },
         () => {
           queryClient.invalidateQueries({ queryKey: ['contact-requests'] });
+          queryClient.invalidateQueries({ queryKey: ['invitations'] });
           queryClient.invalidateQueries({ queryKey: ['contacts'] });
           queryClient.invalidateQueries({ queryKey: ['conversations'] });
         },
@@ -66,6 +85,61 @@ export function useRealtime() {
         () => {
           queryClient.invalidateQueries({ queryKey: ['contacts'] });
           queryClient.invalidateQueries({ queryKey: ['conversations'] });
+          queryClient.invalidateQueries({ queryKey: ['statuses'] });
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'blocked_users' },
+        () => {
+          queryClient.invalidateQueries({ queryKey: ['blocked-users'] });
+          queryClient.invalidateQueries({ queryKey: ['contacts'] });
+          queryClient.invalidateQueries({ queryKey: ['conversations'] });
+          queryClient.invalidateQueries({ queryKey: ['statuses'] });
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'groups' },
+        () => {
+          queryClient.invalidateQueries({ queryKey: ['groups'] });
+          queryClient.invalidateQueries({ queryKey: ['conversations'] });
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'group_members' },
+        (payload) => {
+          const record = (payload.new || payload.old) as { group_id?: string } | null;
+          queryClient.invalidateQueries({ queryKey: ['groups'] });
+          queryClient.invalidateQueries({ queryKey: ['conversations'] });
+          if (record?.group_id) {
+            queryClient.invalidateQueries({ queryKey: ['group-members', record.group_id] });
+          } else {
+            queryClient.invalidateQueries({ queryKey: ['group-members'] });
+          }
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'group_invitations' },
+        () => {
+          queryClient.invalidateQueries({ queryKey: ['group-invitations'] });
+          queryClient.invalidateQueries({ queryKey: ['groups'] });
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'statuses' },
+        () => {
+          queryClient.invalidateQueries({ queryKey: ['statuses'] });
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'status_views' },
+        () => {
+          queryClient.invalidateQueries({ queryKey: ['statuses'] });
         },
       )
       .on(
@@ -73,6 +147,16 @@ export function useRealtime() {
         { event: '*', schema: 'public', table: 'notifications', filter: `user_id=eq.${userId}` },
         () => {
           queryClient.invalidateQueries({ queryKey: ['notifications'] });
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: 'UPDATE', schema: 'public', table: 'profiles' },
+        () => {
+          queryClient.invalidateQueries({ queryKey: ['contacts'] });
+          queryClient.invalidateQueries({ queryKey: ['conversations'] });
+          queryClient.invalidateQueries({ queryKey: ['group-members'] });
+          queryClient.invalidateQueries({ queryKey: ['statuses'] });
         },
       )
       .subscribe((status) => {

@@ -1,10 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  Archive,
+  ArchiveRestore,
   ArrowLeft,
   Ban,
+  Bell,
+  BellOff,
   Check,
+  CheckCheck,
   Edit3,
   FileUp,
   Forward,
@@ -19,6 +24,7 @@ import {
   Smile,
   Square,
   Trash2,
+  Users,
   X,
 } from 'lucide-react';
 import {
@@ -39,7 +45,10 @@ import {
   markConversationRead,
   searchConversationMessages,
   sendMessage,
+  setConversationArchived,
+  setConversationMuted,
   softDeleteMessage,
+  toggleMessageReaction,
   togglePinMessage,
 } from '../services/supabaseData';
 import type { Message } from '../types/tobe';
@@ -58,11 +67,13 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({
   sendTyping,
 }) => {
   const { user } = useAuth();
+  const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
   const selectedId = searchParams.get('c');
 
   const [listFilter, setListFilter] = useState('');
+  const [showArchived, setShowArchived] = useState(false);
   const [showInfo, setShowInfo] = useState(false);
   const [showInChatSearch, setShowInChatSearch] = useState(false);
   const [inChatQuery, setInChatQuery] = useState('');
@@ -71,8 +82,10 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({
   const [replyTo, setReplyTo] = useState<Message | null>(null);
   const [editingMsg, setEditingMsg] = useState<Message | null>(null);
   const [forwardingMsg, setForwardingMsg] = useState<Message | null>(null);
+  const [reactingMsgId, setReactingMsgId] = useState<string | null>(null);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [decryptedMap, setDecryptedMap] = useState<Record<string, string>>({});
+  const decryptedIdsRef = useRef<Set<string>>(new Set());
   const [peerFingerprint, setPeerFingerprint] = useState<string | null>(null);
   const [recording, setRecording] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -125,7 +138,7 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, selectedId]);
 
-  // Compute peer fingerprint & decrypt E2EE messages
+  // Compute peer fingerprint & decrypt E2EE messages without re-triggering on decryptedMap state
   useEffect(() => {
     if (!user || !activeConv?.peer?.identityPublicKey) {
       setPeerFingerprint(null);
@@ -138,7 +151,8 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({
     (async () => {
       const updates: Record<string, string> = {};
       for (const m of messages) {
-        if (m.encryptedPayload && !decryptedMap[m.id]) {
+        if (m.encryptedPayload && !decryptedIdsRef.current.has(m.id)) {
+          decryptedIdsRef.current.add(m.id);
           const plain = await decryptFromPeer(user.id, peerPub, m.encryptedPayload);
           if (plain) updates[m.id] = plain;
         }
@@ -150,7 +164,7 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({
     return () => {
       active = false;
     };
-  }, [user, activeConv?.peer?.identityPublicKey, messages, decryptedMap]);
+  }, [user, activeConv?.peer?.identityPublicKey, messages]);
 
   const handleSendText = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -314,7 +328,43 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({
     queryClient.invalidateQueries({ queryKey: ['blocked-users'] });
   };
 
+  const handleToggleReaction = async (messageId: string, emoji: string) => {
+    setReactingMsgId(null);
+    try {
+      await toggleMessageReaction(messageId, emoji);
+      queryClient.invalidateQueries({ queryKey: ['messages', selectedId] });
+    } catch (err: unknown) {
+      setErrorBanner((err as Error).message || 'Não foi possível reagir à mensagem.');
+    }
+  };
+
+  const handleToggleMuteConv = async () => {
+    if (!activeConv) return;
+    try {
+      await setConversationMuted(activeConv.id, !activeConv.isMuted);
+      queryClient.invalidateQueries({ queryKey: ['conversations'] });
+    } catch (err: unknown) {
+      setErrorBanner((err as Error).message || 'Não foi possível atualizar o silêncio da conversa.');
+    }
+  };
+
+  const handleToggleArchiveConv = async () => {
+    if (!activeConv) return;
+    try {
+      const nextArchived = !activeConv.isArchived;
+      await setConversationArchived(activeConv.id, nextArchived);
+      queryClient.invalidateQueries({ queryKey: ['conversations'] });
+      if (nextArchived) {
+        setSearchParams({});
+      }
+    } catch (err: unknown) {
+      setErrorBanner((err as Error).message || 'Não foi possível arquivar a conversa.');
+    }
+  };
+
+  const archivedCount = conversations.filter((c) => c.isArchived).length;
   const filteredConversations = conversations.filter((c) => {
+    if (Boolean(c.isArchived) !== showArchived) return false;
     const label = c.kind === 'group' ? c.group?.name || '' : c.peer?.fullName || '';
     return label.toLowerCase().includes(listFilter.toLowerCase());
   });
@@ -331,7 +381,23 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({
         } flex-col w-full md:w-80 lg:w-88 shrink-0 border-r border-black/8 dark:border-white/8 bg-[#F4F7F7]/50 dark:bg-[#192A2C]/40`}
       >
         <div className="p-4 border-b border-black/6 dark:border-white/8 space-y-3">
-          <h1 className="font-display text-lg font-bold">Conversas</h1>
+          <div className="flex items-center justify-between gap-2">
+            <h1 className="font-display text-lg font-bold">Conversas</h1>
+            {(archivedCount > 0 || showArchived) && (
+              <button
+                type="button"
+                onClick={() => setShowArchived((v) => !v)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors ${
+                  showArchived
+                    ? 'bg-[#087E8B] text-white'
+                    : 'bg-black/5 dark:bg-white/8 text-[#748486] hover:text-[#172A2C] dark:hover:text-white'
+                }`}
+              >
+                <Archive className="w-3 h-3" />
+                {showArchived ? 'Ver ativas' : `Arquivadas (${archivedCount})`}
+              </button>
+            )}
+          </div>
           <div className="relative">
             <Search className="w-4 h-4 text-[#748486] absolute left-3 top-2.5" />
             <input
@@ -438,7 +504,7 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({
                 <button
                   type="button"
                   onClick={() => setUseE2EE((v) => !v)}
-                  title={useE2EE ? 'Cifragem E2EE ativa' : 'Cifragem E2EE desativada'}
+                  title={useE2EE ? 'Cifragem E2EE ativa (texto 1:1)' : 'Cifragem E2EE desativada'}
                   className={`p-2 rounded-lg text-xs inline-flex items-center gap-1 transition-colors ${
                     useE2EE
                       ? 'text-[#087E8B] dark:text-[#42B8B0] bg-[#087E8B]/10'
@@ -449,6 +515,22 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({
                   <span className="hidden lg:inline">E2EE</span>
                 </button>
               )}
+              <button
+                type="button"
+                onClick={handleToggleMuteConv}
+                title={activeConv.isMuted ? 'Ativar notificações' : 'Silenciar conversa'}
+                className="p-2 rounded-lg text-[#748486] hover:text-[#172A2C] dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/5"
+              >
+                {activeConv.isMuted ? <BellOff className="w-4 h-4 text-[#087E8B]" /> : <Bell className="w-4 h-4" />}
+              </button>
+              <button
+                type="button"
+                onClick={handleToggleArchiveConv}
+                title={activeConv.isArchived ? 'Desarquivar conversa' : 'Arquivar conversa'}
+                className="p-2 rounded-lg text-[#748486] hover:text-[#172A2C] dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/5"
+              >
+                {activeConv.isArchived ? <ArchiveRestore className="w-4 h-4 text-[#087E8B]" /> : <Archive className="w-4 h-4" />}
+              </button>
               <button
                 type="button"
                 onClick={() => setShowInChatSearch((s) => !s)}
@@ -567,7 +649,40 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({
                       </p>
                     )}
 
-                    <div className={`flex items-center justify-between gap-3 pt-0.5 text-[10px] ${isOwn ? 'text-white/75' : 'text-[#748486]'}`}>
+                    {/* Message Reactions Summary */}
+                    {m.reactions && m.reactions.length > 0 && !m.deletedAt && (
+                      <div className="flex flex-wrap gap-1 pt-0.5">
+                        {Object.entries(
+                          m.reactions.reduce<Record<string, { count: number; mine: boolean }>>((acc, r) => {
+                            const entry = acc[r.emoji] || { count: 0, mine: false };
+                            entry.count += 1;
+                            if (r.user_id === user?.id) entry.mine = true;
+                            acc[r.emoji] = entry;
+                            return acc;
+                          }, {}),
+                        ).map(([emoji, info]) => (
+                          <button
+                            key={emoji}
+                            type="button"
+                            onClick={() => handleToggleReaction(m.id, emoji)}
+                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] transition-colors ${
+                              isOwn
+                                ? info.mine
+                                  ? 'bg-white/25 text-white'
+                                  : 'bg-black/15 text-white/90'
+                                : info.mine
+                                  ? 'bg-[#087E8B]/15 text-[#087E8B] dark:text-[#42B8B0]'
+                                  : 'bg-[#F4F7F7] dark:bg-[#101C1E]'
+                            }`}
+                          >
+                            <span>{emoji}</span>
+                            <span className="tabular-nums">{info.count}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className={`flex items-center justify-between gap-3 pt-0.5 text-[10px] relative ${isOwn ? 'text-white/75' : 'text-[#748486]'}`}>
                       <span className="inline-flex items-center gap-1 tabular-nums">
                         {m.encryptedPayload && <Lock className="w-2.5 h-2.5" />}
                         {new Date(m.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
@@ -577,6 +692,13 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({
                       <div className="flex items-center gap-1">
                         {!m.deletedAt && (
                           <div className="hidden group-hover:flex items-center gap-1 mr-1">
+                            <button
+                              type="button"
+                              onClick={() => setReactingMsgId((cur) => (cur === m.id ? null : m.id))}
+                              title="Reagir"
+                            >
+                              <Smile className="w-3 h-3" />
+                            </button>
                             <button type="button" onClick={() => setReplyTo(m)} title="Responder">
                               <Reply className="w-3 h-3" />
                             </button>
@@ -607,8 +729,32 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({
                             )}
                           </div>
                         )}
-                        {isOwn && <Check className="w-3.5 h-3.5 opacity-80" />}
+                        {isOwn &&
+                          (m.receipts?.some((r) => r.user_id !== user?.id && r.status === 'read') ? (
+                            <span title="Lida">
+                              <CheckCheck className="w-3.5 h-3.5 text-white" />
+                            </span>
+                          ) : (
+                            <span title="Enviada">
+                              <Check className="w-3.5 h-3.5 opacity-80" />
+                            </span>
+                          ))}
                       </div>
+
+                      {reactingMsgId === m.id && (
+                        <div className="absolute bottom-6 right-0 p-1.5 rounded-lg bg-white dark:bg-[#192A2C] border border-black/10 dark:border-white/10 shadow-lg flex gap-1 z-20 text-[#172A2C] dark:text-white">
+                          {QUICK_EMOJIS.map((emoji) => (
+                            <button
+                              key={emoji}
+                              type="button"
+                              onClick={() => handleToggleReaction(m.id, emoji)}
+                              className="px-1.5 py-0.5 text-sm hover:bg-black/5 dark:hover:bg-white/10 rounded"
+                            >
+                              {emoji}
+                            </button>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -758,7 +904,7 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({
               </div>
               {peerFingerprint && (
                 <div className="p-3 rounded-lg bg-white dark:bg-[#101C1E] border border-black/8 dark:border-white/8 space-y-1">
-                  <p className="text-[11px] font-medium text-[#087E8B] dark:text-[#42B8B0]">Impressão E2EE</p>
+                  <p className="text-[11px] font-medium text-[#087E8B] dark:text-[#42B8B0]">Impressão E2EE (texto 1:1)</p>
                   <p className="font-mono-nums text-[11px]">{peerFingerprint}</p>
                 </div>
               )}
@@ -769,6 +915,30 @@ export const ChatsPage: React.FC<ChatsPageProps> = ({
               >
                 <Ban className="w-3.5 h-3.5" />
                 Bloquear contacto
+              </button>
+            </div>
+          )}
+
+          {activeConv.kind === 'group' && activeConv.group && (
+            <div className="space-y-3">
+              <Avatar name={activeConv.group.name} src={activeConv.group.avatarUrl} size="xl" />
+              <div>
+                <p className="font-semibold text-sm">{activeConv.group.name}</p>
+                <p className="text-xs text-[#748486]">{activeConv.memberCount} participantes</p>
+                {activeConv.group.description && (
+                  <p className="text-xs text-[#748486] mt-1">{activeConv.group.description}</p>
+                )}
+              </div>
+              <div className="p-3 rounded-lg bg-white dark:bg-[#101C1E] border border-black/8 dark:border-white/8 text-[11px] text-[#748486]">
+                Mensagens de grupo e anexos são protegidos em trânsito (TLS), por controlo RLS e URLs privados temporários.
+              </div>
+              <button
+                type="button"
+                onClick={() => navigate('/app/groups')}
+                className="w-full py-2 px-3 rounded-lg border border-black/10 dark:border-white/10 text-xs font-medium inline-flex items-center justify-center gap-1.5 hover:bg-black/5 dark:hover:bg-white/5"
+              >
+                <Users className="w-3.5 h-3.5 text-[#087E8B]" />
+                Gerir membros do grupo
               </button>
             </div>
           )}

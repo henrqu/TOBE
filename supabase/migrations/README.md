@@ -12,6 +12,10 @@ Executar no Supabase SQL Editor (ou via `supabase db push` após ligar o projeto
 7. `0007_rls_security_policies.sql` — Ativação de RLS e políticas com funções `SECURITY DEFINER` (`is_blocked_between`, `are_contacts`, `is_conversation_member`, `shares_conversation`) sem recursão infinita.
 8. `0008_storage_and_invite_rpc.sql` — Buckets privados (`tobe-avatars`, `tobe-chat-media`, `tobe-status-media`), políticas de Storage RLS e RPCs de convite com aprovação mútua (`get_invitation_preview`, `accept_invitation_recipient`, `confirm_invitation_initiator`, `block_user_tx`).
 9. `0009_realtime_and_auth_trigger.sql` — Trigger `on_auth_user_created` (`handle_new_user`) e publicação `supabase_realtime`.
+10. `0010_fix_get_invitation_preview.sql` — Correção idempotente e segura da RPC `get_invitation_preview`.
+11. `0011_consolidate_core_invitations_messaging.sql` — Consolidação global (schema `private`, `profiles`, `invitations` compatível com `inviter_id`/`creator_id`/`invitee_email`, `contact_requests`, `contacts`, `blocked_users`, `conversations`, `conversation_members` c/ `is_archived`, `messages`, `message_attachments`, `message_reactions`, `message_receipts`, `notifications` e todas as RPCs core).
+12. `0012_groups_statuses_and_notifications.sql` — Grupos privados (`groups`, `group_members`, `group_invitations` + RPCs sem escalação de privilégios), Estados efémeros 24h (`statuses`, `status_views` + limpeza segura) e notificações alargadas.
+13. `0013_storage_buckets_and_realtime.sql` — Os 4 buckets privados (`tobe-avatars`, `tobe-chat-media`, `tobe-status-media`, `tobe-group-media`), Storage RLS completo e subscrição completa em `supabase_realtime`.
 
 ## Variáveis Necessárias para Verificação Remota
 Configurar nos Secrets / variáveis de ambiente:

@@ -1,18 +1,23 @@
 import React, { useEffect, useState } from 'react';
-import { KeyRound, LogOut, Shield, Upload } from 'lucide-react';
+import { useQueryClient } from '@tanstack/react-query';
+import { Check, KeyRound, LogOut, Shield, Trash2, Upload, X } from 'lucide-react';
 import { Avatar } from '../components/common/PrivateMedia';
 import { useAuth } from '../hooks/useAuth';
 import { getKeyFingerprint } from '../services/e2ee';
-import { requireSupabase, updateMyProfile, uploadMyAvatar } from '../services/supabaseData';
+import { removeMyAvatar, requireSupabase, updateMyProfile, uploadMyAvatar } from '../services/supabaseData';
 
 export const SettingsPage: React.FC = () => {
   const { user, refreshProfile, themeMode, setThemeMode, updatePassword, logout } = useAuth();
 
+  const queryClient = useQueryClient();
   const [fullName, setFullName] = useState(user?.fullName || '');
   const [bio, setBio] = useState(user?.bio || '');
   const [statusText, setStatusText] = useState(user?.statusText || '');
   const [profileMsg, setProfileMsg] = useState<string | null>(null);
   const [profileErr, setProfileErr] = useState<string | null>(null);
+  const [previewFile, setPreviewFile] = useState<File | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [avatarBusy, setAvatarBusy] = useState(false);
 
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -31,6 +36,12 @@ export const SettingsPage: React.FC = () => {
     }
   }, [user]);
 
+  useEffect(() => {
+    return () => {
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+    };
+  }, [previewUrl]);
+
   const saveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user) return;
@@ -39,24 +50,74 @@ export const SettingsPage: React.FC = () => {
     try {
       await updateMyProfile(user.id, { fullName, bio, statusText });
       await refreshProfile();
+      queryClient.invalidateQueries({ queryKey: ['contacts'] });
+      queryClient.invalidateQueries({ queryKey: ['conversations'] });
       setProfileMsg('Perfil atualizado.');
     } catch (err: unknown) {
       setProfileErr((err as Error).message || 'Não foi possível atualizar o perfil.');
     }
   };
 
-  const handleAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleAvatarSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file || !user) return;
+    if (!file) return;
     setProfileMsg(null);
     setProfileErr(null);
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      setProfileErr('Selecione uma imagem JPEG, PNG ou WebP.');
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      setProfileErr('A fotografia deve ter no máximo 5 MB.');
+      return;
+    }
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    setPreviewFile(file);
+    setPreviewUrl(URL.createObjectURL(file));
+  };
+
+  const cancelAvatarPreview = () => {
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    setPreviewFile(null);
+    setPreviewUrl(null);
+  };
+
+  const confirmAvatarUpload = async () => {
+    if (!previewFile || !user || avatarBusy) return;
+    setProfileMsg(null);
+    setProfileErr(null);
+    setAvatarBusy(true);
     try {
-      await uploadMyAvatar(user.id, file);
+      await uploadMyAvatar(user.id, previewFile);
+      cancelAvatarPreview();
       await refreshProfile();
+      queryClient.invalidateQueries({ queryKey: ['contacts'] });
+      queryClient.invalidateQueries({ queryKey: ['conversations'] });
       setProfileMsg('Fotografia atualizada.');
     } catch (err: unknown) {
       setProfileErr((err as Error).message || 'Não foi possível carregar a fotografia.');
+    } finally {
+      setAvatarBusy(false);
+    }
+  };
+
+  const handleRemoveAvatar = async () => {
+    if (!user || !user.avatarUrl || avatarBusy) return;
+    setProfileMsg(null);
+    setProfileErr(null);
+    setAvatarBusy(true);
+    try {
+      await removeMyAvatar(user.id);
+      cancelAvatarPreview();
+      await refreshProfile();
+      queryClient.invalidateQueries({ queryKey: ['contacts'] });
+      queryClient.invalidateQueries({ queryKey: ['conversations'] });
+      setProfileMsg('Fotografia removida.');
+    } catch (err: unknown) {
+      setProfileErr((err as Error).message || 'Não foi possível remover a fotografia.');
+    } finally {
+      setAvatarBusy(false);
     }
   };
 
@@ -109,16 +170,59 @@ export const SettingsPage: React.FC = () => {
         onSubmit={saveProfile}
         className="p-6 rounded-xl border border-black/8 dark:border-white/8 bg-white dark:bg-[#192A2C] space-y-5"
       >
-        <div className="flex items-center gap-4">
-          <Avatar name={user.fullName} src={user.avatarUrl} size="xl" />
+        <div className="flex flex-wrap items-center gap-4">
+          <Avatar name={user.fullName} src={previewUrl || user.avatarUrl} size="xl" />
           <div className="space-y-2">
             <p className="text-sm font-semibold">@{user.username}</p>
             <p className="text-xs text-[#748486]">{user.email}</p>
-            <label className="cursor-pointer inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-black/10 dark:border-white/10 text-xs font-medium hover:bg-[#F4F7F7] dark:hover:bg-[#101C1E]">
-              <Upload className="w-3.5 h-3.5 text-[#087E8B] dark:text-[#42B8B0]" />
-              Alterar fotografia
-              <input type="file" accept="image/jpeg,image/png,image/webp" className="hidden" onChange={handleAvatarUpload} />
-            </label>
+            <div className="flex flex-wrap items-center gap-2">
+              {previewFile ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={avatarBusy}
+                    onClick={confirmAvatarUpload}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#087E8B] hover:bg-[#066974] disabled:opacity-60 text-white text-xs font-medium"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    {avatarBusy ? 'A guardar...' : 'Guardar fotografia'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={avatarBusy}
+                    onClick={cancelAvatarPreview}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-black/10 dark:border-white/10 text-xs font-medium hover:bg-black/5 dark:hover:bg-white/5"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    Cancelar
+                  </button>
+                </>
+              ) : (
+                <>
+                  <label className="cursor-pointer inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-black/10 dark:border-white/10 text-xs font-medium hover:bg-[#F4F7F7] dark:hover:bg-[#101C1E]">
+                    <Upload className="w-3.5 h-3.5 text-[#087E8B] dark:text-[#42B8B0]" />
+                    Alterar fotografia
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp"
+                      className="hidden"
+                      onChange={handleAvatarSelect}
+                    />
+                  </label>
+                  {user.avatarUrl && (
+                    <button
+                      type="button"
+                      disabled={avatarBusy}
+                      onClick={handleRemoveAvatar}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-500/25 text-red-600 dark:text-red-400 text-xs font-medium hover:bg-red-500/10 disabled:opacity-60"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Remover
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
           </div>
         </div>
 

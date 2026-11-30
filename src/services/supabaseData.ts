@@ -5,11 +5,17 @@ import type {
   Contact,
   ContactRequest,
   Conversation,
+  GroupInvitationItem,
+  GroupItem,
+  GroupMember,
   Invitation,
   Message,
   MessageAttachment,
+  MessageReaction,
+  MessageReceipt,
   NotificationItem,
   PlanSummary,
+  StatusItem,
   UserProfile,
   UserSettings,
 } from '../types/tobe';
@@ -69,13 +75,41 @@ export function normalizeUsername(raw: string, fallbackId: string): string {
 }
 
 // ---------------------------------------------------------------------------
-// Private Storage Signed URLs (tobe-avatars, tobe-chat-media, tobe-status-media)
+// Private Storage Signed URLs (tobe-avatars, tobe-chat-media, tobe-status-media, tobe-group-media)
 // ---------------------------------------------------------------------------
 const SIGNED_URL_TTL_SECONDS = 3600;
 const CACHE_TTL_MS = 45 * 60 * 1000;
 const signedUrlCache = new Map<string, { url: string; expiresAt: number }>();
 
-const PRIVATE_BUCKETS = ['tobe-avatars', 'tobe-chat-media', 'tobe-status-media'] as const;
+const PRIVATE_BUCKETS = [
+  'tobe-avatars',
+  'tobe-chat-media',
+  'tobe-status-media',
+  'tobe-group-media',
+] as const;
+
+export function invalidateSignedUrl(ref: string | null | undefined): void {
+  if (ref) signedUrlCache.delete(ref);
+}
+
+async function removeStorageRef(ref: string | null | undefined): Promise<void> {
+  if (!ref) return;
+  const parsed = parseStorageRef(ref);
+  if (!parsed) return;
+  invalidateSignedUrl(ref);
+  const supabase = getSupabaseClient();
+  if (!supabase) return;
+  await supabase.storage.from(parsed.bucket).remove([parsed.path]).catch(() => null);
+}
+
+async function requireAuthenticatedUser(): Promise<User> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase.auth.getUser();
+  if (error || !data.user?.id) {
+    throw new Error('Sessão inválida ou expirada. Inicie sessão novamente.');
+  }
+  return data.user;
+}
 
 export function parseStorageRef(ref: string): { bucket: string; path: string } | null {
   const trimmed = ref.replace(/^\/+/, '');
@@ -226,6 +260,8 @@ async function waitMs(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+const PROFILE_CORE_FALLBACK_COLUMNS = 'id, username, full_name, avatar_url';
+
 export async function fetchMyProfile(authUser: User): Promise<UserProfile> {
   const supabase = requireSupabase();
   if (!authUser?.id) {
@@ -233,11 +269,15 @@ export async function fetchMyProfile(authUser: User): Promise<UserProfile> {
   }
 
   let row: DbProfileRow | null = null;
-  let useWildcardSelect = false;
+  let useCoreFallback = false;
 
   for (let attempt = 0; attempt < PROFILE_FETCH_RETRIES; attempt += 1) {
-    const queryResult = useWildcardSelect
-      ? await supabase.from('profiles').select('*').eq('id', authUser.id).maybeSingle()
+    const queryResult = useCoreFallback
+      ? await supabase
+          .from('profiles')
+          .select(PROFILE_CORE_FALLBACK_COLUMNS)
+          .eq('id', authUser.id)
+          .maybeSingle()
       : await supabase
           .from('profiles')
           .select(PROFILE_SELECT_COLUMNS)
@@ -245,11 +285,11 @@ export async function fetchMyProfile(authUser: User): Promise<UserProfile> {
           .maybeSingle();
 
     if (queryResult.error) {
-      if (!useWildcardSelect && isMissingColumnError(queryResult.error)) {
-        useWildcardSelect = true;
+      if (!useCoreFallback && isMissingColumnError(queryResult.error)) {
+        useCoreFallback = true;
         const fallback = await supabase
           .from('profiles')
-          .select('*')
+          .select(PROFILE_CORE_FALLBACK_COLUMNS)
           .eq('id', authUser.id)
           .maybeSingle();
         if (fallback.error) {
@@ -320,6 +360,12 @@ export async function uploadMyAvatar(
   input: File | string,
 ): Promise<string> {
   const supabase = requireSupabase();
+  const authUser = await requireAuthenticatedUser();
+  const targetUserId = authUser.id;
+  if (userId && userId !== targetUserId) {
+    throw new Error('Operação não autorizada para outro utilizador.');
+  }
+
   let blob: Blob;
   let mimeType: string;
   let ext: string;
@@ -342,18 +388,56 @@ export async function uploadMyAvatar(
     throw new Error('A fotografia deve ter no máximo 5 MB.');
   }
 
-  const objectPath = `${userId}/avatar-${Date.now()}.${ext}`;
+  const { data: currentProfile } = await supabase
+    .from('profiles')
+    .select('avatar_url')
+    .eq('id', targetUserId)
+    .maybeSingle();
+  const previousAvatarRef = (currentProfile?.avatar_url as string | null | undefined) ?? null;
+
+  const objectPath = `${targetUserId}/avatar-${Date.now()}.${ext}`;
   const { error: uploadError } = await supabase.storage
     .from('tobe-avatars')
-    .upload(objectPath, blob, { contentType: mimeType, upsert: true });
+    .upload(objectPath, blob, { contentType: mimeType, upsert: false });
 
   if (uploadError) {
     throw new Error(uploadError.message || 'Erro ao guardar fotografia de perfil.');
   }
 
   const storageRef = `tobe-avatars/${objectPath}`;
-  await updateMyProfile(userId, { avatarUrl: storageRef });
+  try {
+    await updateMyProfile(targetUserId, { avatarUrl: storageRef });
+  } catch (err) {
+    await removeStorageRef(storageRef);
+    throw err;
+  }
+
+  if (previousAvatarRef && previousAvatarRef !== storageRef) {
+    await removeStorageRef(previousAvatarRef);
+  }
+
   return storageRef;
+}
+
+export async function removeMyAvatar(userId: string): Promise<void> {
+  const supabase = requireSupabase();
+  const authUser = await requireAuthenticatedUser();
+  const targetUserId = authUser.id;
+  if (userId && userId !== targetUserId) {
+    throw new Error('Operação não autorizada para outro utilizador.');
+  }
+
+  const { data: currentProfile } = await supabase
+    .from('profiles')
+    .select('avatar_url')
+    .eq('id', targetUserId)
+    .maybeSingle();
+  const previousAvatarRef = (currentProfile?.avatar_url as string | null | undefined) ?? null;
+
+  await updateMyProfile(targetUserId, { avatarUrl: null });
+  if (previousAvatarRef) {
+    await removeStorageRef(previousAvatarRef);
+  }
 }
 
 export async function touchLastSeen(userId: string): Promise<void> {
@@ -632,7 +716,7 @@ export async function fetchMyContacts(
     if (isMissingColumnError(profRes.error)) {
       const fallbackRes = await supabase
         .from('profiles')
-        .select('*')
+        .select(PROFILE_CORE_FALLBACK_COLUMNS)
         .in('id', peerIds);
       if (fallbackRes.error) {
         throw new Error(fallbackRes.error.message || 'Erro ao carregar perfis de contactos.');
@@ -719,24 +803,55 @@ export async function removeContact(contactUserId: string): Promise<void> {
 // ---------------------------------------------------------------------------
 // Conversations, Messages, Attachments & Notifications (TAREFA 4)
 // ---------------------------------------------------------------------------
+interface MembershipRow {
+  conversation_id: string;
+  is_muted?: boolean | null;
+  is_archived?: boolean | null;
+  last_read_at?: string | null;
+}
+
+interface DbGroupSummaryRow {
+  id: string;
+  conversation_id: string;
+  name: string;
+  description: string | null;
+  avatar_url: string | null;
+  category: string;
+}
+
 export async function fetchConversations(
   userId: string,
   onlineUserIds?: Set<string>,
 ): Promise<Conversation[]> {
   const supabase = requireSupabase();
 
-  const { data: myMemberships, error: memError } = await supabase
+  let myMemberships: MembershipRow[] = [];
+  const primaryMem = await supabase
     .from('conversation_members')
-    .select('conversation_id, is_muted, last_read_at')
+    .select('conversation_id, is_muted, is_archived, last_read_at')
     .eq('user_id', userId);
 
-  if (memError) throw new Error(memError.message || 'Erro ao carregar conversas.');
-  if (!myMemberships || myMemberships.length === 0) return [];
+  if (primaryMem.error) {
+    if (isMissingColumnError(primaryMem.error)) {
+      const fallbackMem = await supabase
+        .from('conversation_members')
+        .select('conversation_id, is_muted, last_read_at')
+        .eq('user_id', userId);
+      if (fallbackMem.error) throw new Error(fallbackMem.error.message || 'Erro ao carregar conversas.');
+      myMemberships = (fallbackMem.data || []) as MembershipRow[];
+    } else {
+      throw new Error(primaryMem.error.message || 'Erro ao carregar conversas.');
+    }
+  } else {
+    myMemberships = (primaryMem.data || []) as MembershipRow[];
+  }
+
+  if (myMemberships.length === 0) return [];
 
   const convIds = myMemberships.map((m) => m.conversation_id);
   const myMemMap = new Map(myMemberships.map((m) => [m.conversation_id, m]));
 
-  const [convRes, allMembersRes, blockedRes, recentMsgRes] = await Promise.all([
+  const [convRes, allMembersRes, blockedRes, recentMsgRes, groupsRes] = await Promise.all([
     supabase
       .from('conversations')
       .select('id, kind, last_message_at, created_at')
@@ -755,6 +870,10 @@ export async function fetchConversations(
       .in('conversation_id', convIds)
       .order('created_at', { ascending: false })
       .limit(200),
+    supabase
+      .from('groups')
+      .select('id, conversation_id, name, description, avatar_url, category')
+      .in('conversation_id', convIds),
   ]);
 
   if (convRes.error) throw new Error(convRes.error.message || 'Erro ao carregar conversas.');
@@ -774,11 +893,21 @@ export async function fetchConversations(
 
     let convProfiles = convProfRes.data as DbProfileRow[] | null;
     if (convProfRes.error && isMissingColumnError(convProfRes.error)) {
-      const fallback = await supabase.from('profiles').select('*').in('id', otherUserIds);
+      const fallback = await supabase
+        .from('profiles')
+        .select(PROFILE_CORE_FALLBACK_COLUMNS)
+        .in('id', otherUserIds);
       convProfiles = (fallback.data || []) as DbProfileRow[];
     }
     for (const p of convProfiles || []) {
       profileMap.set(p.id, p);
+    }
+  }
+
+  const groupByConv = new Map<string, DbGroupSummaryRow>();
+  if (!groupsRes.error && groupsRes.data) {
+    for (const g of groupsRes.data as DbGroupSummaryRow[]) {
+      groupByConv.set(g.conversation_id, g);
     }
   }
 
@@ -828,11 +957,13 @@ export async function fetchConversations(
     const memberIds = membersByConv.get(c.id) || [];
     const peerId = c.kind === 'direct' ? memberIds.find((id) => id !== userId) || null : null;
     const peerProfile = peerId ? profileMap.get(peerId) || null : null;
+    const grp = c.kind === 'group' ? groupByConv.get(c.id) || null : null;
 
     return {
       id: c.id,
       kind: c.kind as 'direct' | 'group',
       isMuted: Boolean(myMem?.is_muted),
+      isArchived: Boolean(myMem?.is_archived),
       isBlocked: Boolean(peerId && blockedSet.has(peerId)),
       lastMessageAt: c.last_message_at,
       unreadCount: unreadByConv.get(c.id) || 0,
@@ -851,7 +982,15 @@ export async function fetchConversations(
             lastSeenAt: peerProfile.last_seen_at || c.created_at,
           }
         : null,
-      group: null,
+      group: grp
+        ? {
+            id: grp.id,
+            name: grp.name,
+            description: grp.description || '',
+            avatarUrl: grp.avatar_url ?? null,
+            category: grp.category || 'friends',
+          }
+        : null,
       lastMessage: lastMessageByConv.get(c.id) || null,
     };
   });
@@ -863,6 +1002,28 @@ export async function fetchConversations(
   });
 
   return conversations;
+}
+
+export async function setConversationMuted(conversationId: string, isMuted: boolean): Promise<void> {
+  const supabase = requireSupabase();
+  const authUser = await requireAuthenticatedUser();
+  const { error } = await supabase
+    .from('conversation_members')
+    .update({ is_muted: isMuted })
+    .eq('conversation_id', conversationId)
+    .eq('user_id', authUser.id);
+  if (error) throw new Error(error.message || 'Não foi possível silenciar a conversa.');
+}
+
+export async function setConversationArchived(conversationId: string, isArchived: boolean): Promise<void> {
+  const supabase = requireSupabase();
+  const authUser = await requireAuthenticatedUser();
+  const { error } = await supabase
+    .from('conversation_members')
+    .update({ is_archived: isArchived })
+    .eq('conversation_id', conversationId)
+    .eq('user_id', authUser.id);
+  if (error) throw new Error(error.message || 'Não foi possível arquivar a conversa.');
 }
 
 interface DbMessageRow {
@@ -886,7 +1047,7 @@ async function hydrateMessages(rows: DbMessageRow[]): Promise<Message[]> {
   const msgIds = rows.map((m) => m.id);
   const senderIds = Array.from(new Set(rows.map((m) => m.sender_id)));
 
-  const [attachRes, senderRes] = await Promise.all([
+  const [attachRes, senderRes, reactRes, receiptRes] = await Promise.all([
     supabase
       .from('message_attachments')
       .select('id, message_id, storage_path, file_name, mime_type, file_size_bytes, duration_ms')
@@ -895,6 +1056,14 @@ async function hydrateMessages(rows: DbMessageRow[]): Promise<Message[]> {
       .from('profiles')
       .select('id, username, full_name, avatar_url')
       .in('id', senderIds),
+    supabase
+      .from('message_reactions')
+      .select('message_id, user_id, emoji')
+      .in('message_id', msgIds),
+    supabase
+      .from('message_receipts')
+      .select('message_id, user_id, status, read_at')
+      .in('message_id', msgIds),
   ]);
 
   const attachMap = new Map<string, MessageAttachment[]>();
@@ -909,6 +1078,28 @@ async function hydrateMessages(rows: DbMessageRow[]): Promise<Message[]> {
       durationMs: att.duration_ms,
     });
     attachMap.set(att.message_id, list);
+  }
+
+  const reactMap = new Map<string, MessageReaction[]>();
+  if (!reactRes.error && reactRes.data) {
+    for (const r of reactRes.data) {
+      const list = reactMap.get(r.message_id) || [];
+      list.push({ emoji: r.emoji, user_id: r.user_id });
+      reactMap.set(r.message_id, list);
+    }
+  }
+
+  const receiptMap = new Map<string, MessageReceipt[]>();
+  if (!receiptRes.error && receiptRes.data) {
+    for (const rc of receiptRes.data) {
+      const list = receiptMap.get(rc.message_id) || [];
+      list.push({
+        user_id: rc.user_id,
+        status: rc.status as MessageReceipt['status'],
+        read_at: rc.read_at,
+      });
+      receiptMap.set(rc.message_id, list);
+    }
   }
 
   const senderMap = new Map((senderRes.data || []).map((s) => [s.id, s]));
@@ -932,8 +1123,8 @@ async function hydrateMessages(rows: DbMessageRow[]): Promise<Message[]> {
       deletedAt: m.deleted_at,
       createdAt: m.created_at,
       attachments: attachMap.get(m.id) || [],
-      reactions: [],
-      receipts: [],
+      reactions: reactMap.get(m.id) || [],
+      receipts: receiptMap.get(m.id) || [],
     };
   });
 }
@@ -1017,16 +1208,52 @@ export async function fetchConversationFiles(
 
 export async function markConversationRead(conversationId: string, userId: string): Promise<void> {
   const supabase = requireSupabase();
-  await supabase
-    .from('conversation_members')
-    .update({ last_read_at: new Date().toISOString() })
-    .eq('conversation_id', conversationId)
-    .eq('user_id', userId);
+  const rpcRes = await supabase.rpc('mark_conversation_read_tx', {
+    p_conversation_id: conversationId,
+  });
+  if (rpcRes.error) {
+    await supabase
+      .from('conversation_members')
+      .update({ last_read_at: new Date().toISOString() })
+      .eq('conversation_id', conversationId)
+      .eq('user_id', userId);
+  }
+}
+
+export async function toggleMessageReaction(messageId: string, emoji: string): Promise<void> {
+  const supabase = requireSupabase();
+  const authUser = await requireAuthenticatedUser();
+  const cleanEmoji = emoji.trim().slice(0, 16);
+  if (!cleanEmoji) return;
+
+  const { data: existing } = await supabase
+    .from('message_reactions')
+    .select('id')
+    .eq('message_id', messageId)
+    .eq('user_id', authUser.id)
+    .eq('emoji', cleanEmoji)
+    .maybeSingle();
+
+  if (existing?.id) {
+    const { error } = await supabase
+      .from('message_reactions')
+      .delete()
+      .eq('id', existing.id)
+      .eq('user_id', authUser.id);
+    if (error) throw new Error(error.message || 'Não foi possível remover a reação.');
+  } else {
+    const { error } = await supabase.from('message_reactions').insert({
+      message_id: messageId,
+      user_id: authUser.id,
+      emoji: cleanEmoji,
+    });
+    if (error) throw new Error(error.message || 'Não foi possível adicionar a reação.');
+  }
 }
 
 export async function sendMessage(payload: {
   conversationId: string;
-  senderId: string;
+  senderId?: string;
   messageType: Message['messageType'];
   body: string;
   encryptedPayload?: string | null;
@@ -1040,12 +1267,14 @@ export async function sendMessage(payload: {
   };
 }): Promise<void> {
   const supabase = requireSupabase();
+  const authUser = await requireAuthenticatedUser();
+  const verifiedSenderId = authUser.id;
 
   const { data: msgRow, error: msgError } = await supabase
     .from('messages')
     .insert({
       conversation_id: payload.conversationId,
-      sender_id: payload.senderId,
+      sender_id: verifiedSenderId,
       message_type: payload.messageType,
       body: payload.body,
       encrypted_payload: payload.encryptedPayload || null,
@@ -1062,10 +1291,14 @@ export async function sendMessage(payload: {
   if (payload.attachment) {
     const { blob, fileName, mimeType, durationMs } = payload.attachment;
     if (blob.size > 50 * 1024 * 1024) {
+      await supabase
+        .from('messages')
+        .update({ deleted_at: new Date().toISOString(), body: '' })
+        .eq('id', msgRow.id);
       throw new Error('O ficheiro excede o limite de 50 MB.');
     }
     const safeExt = extensionFromMime(mimeType, fileName);
-    const objectPath = `${payload.conversationId}/${payload.senderId}/${crypto.randomUUID()}.${safeExt}`;
+    const objectPath = `${payload.conversationId}/${verifiedSenderId}/${crypto.randomUUID()}.${safeExt}`;
 
     const { error: uploadError } = await supabase.storage
       .from('tobe-chat-media')
@@ -1079,10 +1312,11 @@ export async function sendMessage(payload: {
       throw new Error(uploadError.message || 'Falha no carregamento do anexo.');
     }
 
+    const storageRef = `tobe-chat-media/${objectPath}`;
     const { error: attError } = await supabase.from('message_attachments').insert({
       message_id: msgRow.id,
-      uploader_id: payload.senderId,
-      storage_path: `tobe-chat-media/${objectPath}`,
+      uploader_id: verifiedSenderId,
+      storage_path: storageRef,
       file_name: fileName.slice(0, 180),
       mime_type: mimeType,
       file_size_bytes: blob.size,
@@ -1090,6 +1324,11 @@ export async function sendMessage(payload: {
     });
 
     if (attError) {
+      await removeStorageRef(storageRef);
+      await supabase
+        .from('messages')
+        .update({ deleted_at: new Date().toISOString(), body: '' })
+        .eq('id', msgRow.id);
       throw new Error(attError.message || 'Falha ao registar anexo da mensagem.');
     }
   }
@@ -1101,16 +1340,24 @@ export async function editMessage(
   body: string,
 ): Promise<void> {
   const supabase = requireSupabase();
+  const authUser = await requireAuthenticatedUser();
+  if (senderId && senderId !== authUser.id) {
+    throw new Error('Sem permissão para editar mensagem de outro utilizador.');
+  }
   const { error } = await supabase
     .from('messages')
     .update({ body, edited_at: new Date().toISOString() })
     .eq('id', messageId)
-    .eq('sender_id', senderId);
+    .eq('sender_id', authUser.id);
   if (error) throw new Error(error.message || 'Não foi possível editar a mensagem.');
 }
 
 export async function softDeleteMessage(messageId: string, senderId: string): Promise<void> {
   const supabase = requireSupabase();
+  const authUser = await requireAuthenticatedUser();
+  if (senderId && senderId !== authUser.id) {
+    throw new Error('Sem permissão para eliminar mensagem de outro utilizador.');
+  }
   const { error } = await supabase
     .from('messages')
     .update({
@@ -1119,7 +1366,7 @@ export async function softDeleteMessage(messageId: string, senderId: string): Pr
       encrypted_payload: null,
     })
     .eq('id', messageId)
-    .eq('sender_id', senderId);
+    .eq('sender_id', authUser.id);
   if (error) throw new Error(error.message || 'Não foi possível eliminar a mensagem.');
 }
 
@@ -1129,16 +1376,486 @@ export async function togglePinMessage(
   currentlyPinned: boolean,
 ): Promise<void> {
   const supabase = requireSupabase();
+  const authUser = await requireAuthenticatedUser();
+  if (senderId && senderId !== authUser.id) {
+    throw new Error('Sem permissão para fixar mensagem.');
+  }
   const { error } = await supabase
     .from('messages')
     .update({ is_pinned: !currentlyPinned })
     .eq('id', messageId)
-    .eq('sender_id', senderId);
+    .eq('sender_id', authUser.id);
   if (error) throw new Error(error.message || 'Não foi possível atualizar a fixação da mensagem.');
 }
 
 // ---------------------------------------------------------------------------
-// Notifications (TAREFA 4)
+// Private Groups (groups, group_members, group_invitations, tobe-group-media)
+// ---------------------------------------------------------------------------
+export async function fetchMyGroups(): Promise<GroupItem[]> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase.rpc('get_my_groups');
+  if (error) throw new Error(error.message || 'Erro ao carregar grupos privados.');
+
+  return ((data || []) as Array<{
+    id: string;
+    conversation_id: string;
+    name: string;
+    description: string;
+    avatar_url: string | null;
+    category: GroupItem['category'];
+    require_admin_approval: boolean;
+    my_role: GroupItem['myRole'];
+    my_status: GroupItem['myStatus'];
+    is_muted: boolean;
+    member_count: number;
+    created_at: string;
+  }>).map((g) => ({
+    id: g.id,
+    conversationId: g.conversation_id,
+    name: g.name,
+    description: g.description || '',
+    avatarUrl: g.avatar_url ?? null,
+    category: g.category,
+    requireAdminApproval: Boolean(g.require_admin_approval),
+    myRole: g.my_role,
+    myStatus: g.my_status,
+    isMuted: Boolean(g.is_muted),
+    memberCount: Number(g.member_count || 1),
+    createdAt: g.created_at,
+  }));
+}
+
+export async function fetchGroupMembers(groupId: string): Promise<GroupMember[]> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase.rpc('get_group_members', {
+    p_group_id: groupId,
+  });
+  if (error) throw new Error(error.message || 'Erro ao carregar membros do grupo.');
+
+  return ((data || []) as Array<{
+    user_id: string;
+    role: GroupMember['role'];
+    status: GroupMember['status'];
+    joined_at: string;
+    full_name: string;
+    username: string;
+    avatar_url: string | null;
+  }>).map((m) => ({
+    userId: m.user_id,
+    role: m.role,
+    status: m.status,
+    joinedAt: m.joined_at,
+    fullName: m.full_name,
+    username: m.username,
+    avatarUrl: m.avatar_url ?? null,
+  }));
+}
+
+export async function fetchMyGroupInvitations(): Promise<GroupInvitationItem[]> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase.rpc('get_my_group_invitations');
+  if (error) throw new Error(error.message || 'Erro ao carregar convites para grupos.');
+
+  return ((data || []) as Array<{
+    id: string;
+    group_id: string;
+    group_name: string;
+    group_description: string;
+    group_avatar_url: string | null;
+    group_category: GroupItem['category'];
+    inviter_id: string;
+    inviter_name: string;
+    inviter_username: string;
+    inviter_avatar_url: string | null;
+    status: GroupInvitationItem['status'];
+    expires_at: string;
+    created_at: string;
+  }>).map((gi) => ({
+    id: gi.id,
+    groupId: gi.group_id,
+    groupName: gi.group_name,
+    groupDescription: gi.group_description || '',
+    groupAvatarUrl: gi.group_avatar_url ?? null,
+    groupCategory: gi.group_category,
+    inviterId: gi.inviter_id,
+    inviterName: gi.inviter_name,
+    inviterUsername: gi.inviter_username,
+    inviterAvatarUrl: gi.inviter_avatar_url ?? null,
+    status: gi.status,
+    expiresAt: gi.expires_at,
+    createdAt: gi.created_at,
+  }));
+}
+
+async function uploadGroupAvatarFile(groupId: string, uploaderId: string, file: File): Promise<string> {
+  const supabase = requireSupabase();
+  const mimeType = file.type || 'image/png';
+  if (!['image/jpeg', 'image/png', 'image/webp'].includes(mimeType)) {
+    throw new Error('Selecione uma imagem JPEG, PNG ou WebP para o grupo.');
+  }
+  if (file.size > 5 * 1024 * 1024) {
+    throw new Error('A fotografia do grupo deve ter no máximo 5 MB.');
+  }
+  const ext = extensionFromMime(mimeType, file.name);
+  const objectPath = `${groupId}/${uploaderId}/avatar-${Date.now()}.${ext}`;
+
+  const { error } = await supabase.storage
+    .from('tobe-group-media')
+    .upload(objectPath, file, { contentType: mimeType, upsert: false });
+
+  if (error) {
+    throw new Error(error.message || 'Erro ao carregar fotografia do grupo.');
+  }
+  return `tobe-group-media/${objectPath}`;
+}
+
+export async function createGroup(payload: {
+  name: string;
+  description?: string;
+  category?: GroupItem['category'];
+  requireAdminApproval?: boolean;
+  memberIds?: string[];
+  avatarFile?: File | null;
+}): Promise<{ groupId: string; conversationId: string }> {
+  const supabase = requireSupabase();
+  const authUser = await requireAuthenticatedUser();
+
+  const { data, error } = await supabase.rpc('create_group_tx', {
+    p_name: payload.name.trim(),
+    p_description: (payload.description || '').trim(),
+    p_category: payload.category || 'friends',
+    p_require_admin_approval: payload.requireAdminApproval ?? true,
+    p_member_ids: payload.memberIds || [],
+    p_avatar_url: null,
+  });
+
+  if (error) throw new Error(error.message || 'Não foi possível criar o grupo.');
+  const row = (Array.isArray(data) ? data[0] : data) as
+    | { group_id: string; conversation_id: string }
+    | undefined;
+  if (!row?.group_id || !row?.conversation_id) {
+    throw new Error('Resposta inválida ao criar grupo.');
+  }
+
+  if (payload.avatarFile) {
+    const uploadedRef = await uploadGroupAvatarFile(row.group_id, authUser.id, payload.avatarFile);
+    const { error: updErr } = await supabase.rpc('update_group_tx', {
+      p_group_id: row.group_id,
+      p_avatar_url: uploadedRef,
+    });
+    if (updErr) {
+      await removeStorageRef(uploadedRef);
+      throw new Error(updErr.message || 'Grupo criado, mas falhou ao associar fotografia.');
+    }
+  }
+
+  return { groupId: row.group_id, conversationId: row.conversation_id };
+}
+
+export async function updateGroup(
+  groupId: string,
+  patch: {
+    name?: string;
+    description?: string;
+    category?: GroupItem['category'];
+    requireAdminApproval?: boolean;
+    avatarFile?: File | null;
+    clearAvatar?: boolean;
+    previousAvatarUrl?: string | null;
+  },
+): Promise<void> {
+  const supabase = requireSupabase();
+  const authUser = await requireAuthenticatedUser();
+
+  let newAvatarRef: string | null = null;
+  if (patch.avatarFile) {
+    newAvatarRef = await uploadGroupAvatarFile(groupId, authUser.id, patch.avatarFile);
+  }
+
+  const { error } = await supabase.rpc('update_group_tx', {
+    p_group_id: groupId,
+    p_name: patch.name !== undefined ? patch.name.trim() : null,
+    p_description: patch.description !== undefined ? patch.description.trim() : null,
+    p_category: patch.category ?? null,
+    p_avatar_url: newAvatarRef,
+    p_clear_avatar: Boolean(patch.clearAvatar),
+    p_require_admin_approval: patch.requireAdminApproval ?? null,
+  });
+
+  if (error) {
+    if (newAvatarRef) await removeStorageRef(newAvatarRef);
+    throw new Error(error.message || 'Não foi possível atualizar o grupo.');
+  }
+
+  if ((newAvatarRef || patch.clearAvatar) && patch.previousAvatarUrl && patch.previousAvatarUrl !== newAvatarRef) {
+    await removeStorageRef(patch.previousAvatarUrl);
+  }
+}
+
+export async function inviteToGroup(groupId: string, inviteeId: string): Promise<string> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase.rpc('invite_to_group_tx', {
+    p_group_id: groupId,
+    p_invitee_id: inviteeId,
+  });
+  if (error) throw new Error(error.message || 'Não foi possível enviar o convite para o grupo.');
+  return String(data);
+}
+
+export async function respondGroupInvitation(
+  invitationId: string,
+  accept: boolean,
+): Promise<'accepted' | 'rejected'> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase.rpc('respond_group_invitation_tx', {
+    p_invitation_id: invitationId,
+    p_accept: accept,
+  });
+  if (error) throw new Error(error.message || 'Não foi possível responder ao convite do grupo.');
+  return (data as 'accepted' | 'rejected') || (accept ? 'accepted' : 'rejected');
+}
+
+export async function updateGroupMemberRole(
+  groupId: string,
+  targetUserId: string,
+  role: 'admin' | 'member',
+): Promise<void> {
+  const supabase = requireSupabase();
+  const { error } = await supabase.rpc('update_group_member_role_tx', {
+    p_group_id: groupId,
+    p_target_user_id: targetUserId,
+    p_role: role,
+  });
+  if (error) throw new Error(error.message || 'Não foi possível atualizar o cargo do membro.');
+}
+
+export async function removeGroupMember(groupId: string, targetUserId: string): Promise<void> {
+  const supabase = requireSupabase();
+  const { error } = await supabase.rpc('remove_or_leave_group_tx', {
+    p_group_id: groupId,
+    p_target_user_id: targetUserId,
+  });
+  if (error) throw new Error(error.message || 'Não foi possível remover o membro.');
+}
+
+export async function leaveGroup(groupId: string): Promise<void> {
+  const supabase = requireSupabase();
+  const { error } = await supabase.rpc('remove_or_leave_group_tx', {
+    p_group_id: groupId,
+    p_target_user_id: null,
+  });
+  if (error) throw new Error(error.message || 'Não foi possível sair do grupo.');
+}
+
+export async function closeGroup(groupId: string): Promise<void> {
+  const supabase = requireSupabase();
+  const { error } = await supabase.rpc('close_group_tx', {
+    p_group_id: groupId,
+  });
+  if (error) throw new Error(error.message || 'Não foi possível encerrar o grupo.');
+}
+
+export async function setGroupMuted(groupId: string, muted: boolean): Promise<void> {
+  const supabase = requireSupabase();
+  const { error } = await supabase.rpc('set_group_muted_tx', {
+    p_group_id: groupId,
+    p_muted: muted,
+  });
+  if (error) throw new Error(error.message || 'Não foi possível atualizar o silêncio do grupo.');
+}
+
+// ---------------------------------------------------------------------------
+// 24h Ephemeral Statuses (statuses, status_views, tobe-status-media)
+// ---------------------------------------------------------------------------
+export async function fetchStatusesFeed(userId: string): Promise<StatusItem[]> {
+  const supabase = requireSupabase();
+  const nowIso = new Date().toISOString();
+
+  const { data: statusRows, error } = await supabase
+    .from('statuses')
+    .select(
+      'id, user_id, media_type, content, media_path, background_color, privacy_mode, allowed_contact_ids, excluded_contact_ids, expires_at, created_at',
+    )
+    .gt('expires_at', nowIso)
+    .order('created_at', { ascending: false })
+    .limit(100);
+
+  if (error) throw new Error(error.message || 'Erro ao carregar estados.');
+  if (!statusRows || statusRows.length === 0) return [];
+
+  const statusIds = statusRows.map((s) => s.id);
+  const authorIds = Array.from(new Set(statusRows.map((s) => s.user_id)));
+
+  const [authorsRes, viewsRes] = await Promise.all([
+    supabase
+      .from('profiles')
+      .select('id, full_name, username, avatar_url')
+      .in('id', authorIds),
+    supabase
+      .from('status_views')
+      .select('status_id, viewer_id, reaction, viewed_at')
+      .in('status_id', statusIds)
+      .order('viewed_at', { ascending: false }),
+  ]);
+
+  const viewerIds = Array.from(new Set((viewsRes.data || []).map((v) => v.viewer_id)));
+  const viewerProfilesRes =
+    viewerIds.length > 0
+      ? await supabase
+          .from('profiles')
+          .select('id, full_name, username, avatar_url')
+          .in('id', viewerIds)
+      : { data: [] };
+
+  const profileMap = new Map<
+    string,
+    { id: string; full_name: string; username: string; avatar_url: string | null }
+  >();
+  for (const p of authorsRes.data || []) profileMap.set(p.id, p);
+  for (const p of viewerProfilesRes.data || []) profileMap.set(p.id, p);
+
+  const viewsByStatus = new Map<string, StatusItem['views']>();
+  for (const v of viewsRes.data || []) {
+    const vp = profileMap.get(v.viewer_id);
+    const list = viewsByStatus.get(v.status_id) || [];
+    list.push({
+      viewerId: v.viewer_id,
+      fullName: vp?.full_name || 'Contacto',
+      username: vp?.username || 'contacto',
+      avatarUrl: vp?.avatar_url ?? null,
+      reaction: v.reaction ?? null,
+      viewedAt: v.viewed_at,
+    });
+    viewsByStatus.set(v.status_id, list);
+  }
+
+  return statusRows.map((s) => {
+    const author = profileMap.get(s.user_id);
+    const statusViews = viewsByStatus.get(s.id) || [];
+    const myView = statusViews.find((v) => v.viewerId === userId);
+    return {
+      id: s.id,
+      userId: s.user_id,
+      authorName: author?.full_name || 'Contacto',
+      authorUsername: author?.username || 'contacto',
+      authorAvatar: author?.avatar_url ?? null,
+      mediaType: s.media_type as StatusItem['mediaType'],
+      content: s.content || '',
+      mediaUrl: s.media_path ?? null,
+      backgroundColor: s.background_color || '#087E8B',
+      privacyMode: s.privacy_mode as StatusItem['privacyMode'],
+      allowedContactIds: s.allowed_contact_ids || [],
+      excludedContactIds: s.excluded_contact_ids || [],
+      expiresAt: s.expires_at,
+      createdAt: s.created_at,
+      viewsCount: statusViews.length,
+      isViewedByMe: Boolean(myView),
+      myReaction: myView?.reaction ?? null,
+      views: statusViews,
+    };
+  });
+}
+
+export async function createStatus(payload: {
+  mediaType: 'text' | 'image' | 'video';
+  content: string;
+  file?: File | null;
+  backgroundColor?: string;
+  privacyMode: 'all_contacts' | 'selected_contacts' | 'exclude_contacts';
+  allowedContactIds?: string[];
+  excludedContactIds?: string[];
+}): Promise<void> {
+  const supabase = requireSupabase();
+  const authUser = await requireAuthenticatedUser();
+  const cleanContent = payload.content.trim().slice(0, 700);
+
+  if (payload.mediaType === 'text' && !cleanContent) {
+    throw new Error('Escreva uma mensagem para publicar um estado de texto.');
+  }
+  if (payload.mediaType !== 'text' && !payload.file) {
+    throw new Error('Selecione uma imagem ou vídeo para publicar.');
+  }
+
+  let uploadedRef: string | null = null;
+  if (payload.file) {
+    const mimeType = payload.file.type;
+    const allowedMimes =
+      payload.mediaType === 'image'
+        ? ['image/jpeg', 'image/png', 'image/webp']
+        : ['video/mp4', 'video/webm'];
+    if (!allowedMimes.includes(mimeType)) {
+      throw new Error(
+        payload.mediaType === 'image'
+          ? 'Selecione uma imagem JPEG, PNG ou WebP.'
+          : 'Selecione um vídeo MP4 ou WebM.',
+      );
+    }
+    if (payload.file.size > 20 * 1024 * 1024) {
+      throw new Error('O ficheiro de estado deve ter no máximo 20 MB.');
+    }
+
+    const ext = extensionFromMime(mimeType, payload.file.name);
+    const objectPath = `${authUser.id}/${crypto.randomUUID()}.${ext}`;
+    const { error: uploadError } = await supabase.storage
+      .from('tobe-status-media')
+      .upload(objectPath, payload.file, { contentType: mimeType, upsert: false });
+    if (uploadError) {
+      throw new Error(uploadError.message || 'Falha no carregamento do estado.');
+    }
+    uploadedRef = `tobe-status-media/${objectPath}`;
+  }
+
+  const { error } = await supabase.from('statuses').insert({
+    user_id: authUser.id,
+    media_type: payload.mediaType,
+    content: cleanContent,
+    media_path: uploadedRef,
+    background_color: payload.backgroundColor || '#087E8B',
+    privacy_mode: payload.privacyMode,
+    allowed_contact_ids: payload.privacyMode === 'selected_contacts' ? payload.allowedContactIds || [] : [],
+    excluded_contact_ids: payload.privacyMode === 'exclude_contacts' ? payload.excludedContactIds || [] : [],
+  });
+
+  if (error) {
+    if (uploadedRef) await removeStorageRef(uploadedRef);
+    throw new Error(error.message || 'Não foi possível publicar o estado.');
+  }
+}
+
+export async function recordStatusView(statusId: string, reaction?: string): Promise<void> {
+  const supabase = requireSupabase();
+  const { error } = await supabase.rpc('record_status_view_tx', {
+    p_status_id: statusId,
+    p_reaction: reaction ?? null,
+  });
+  if (error) throw new Error(error.message || 'Não foi possível registar visualização.');
+}
+
+export async function deleteStatus(statusId: string, mediaPath?: string | null): Promise<void> {
+  const supabase = requireSupabase();
+  const authUser = await requireAuthenticatedUser();
+  const { error } = await supabase
+    .from('statuses')
+    .delete()
+    .eq('id', statusId)
+    .eq('user_id', authUser.id);
+  if (error) throw new Error(error.message || 'Não foi possível eliminar o estado.');
+  if (mediaPath) {
+    await removeStorageRef(mediaPath);
+  }
+}
+
+export async function cleanupExpiredStatuses(): Promise<number> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase.rpc('cleanup_expired_statuses_tx');
+  if (error) return 0;
+  const rows = (data || []) as Array<{ deleted_media_path: string | null }>;
+  await Promise.all(rows.map((r) => removeStorageRef(r.deleted_media_path)));
+  return rows.length;
+}
+
+// ---------------------------------------------------------------------------
+// Notifications (TAREFA 4 & Global Integration)
 // ---------------------------------------------------------------------------
 export async function fetchNotifications(userId: string): Promise<NotificationItem[]> {
   const supabase = requireSupabase();
@@ -1161,12 +1878,32 @@ export async function fetchNotifications(userId: string): Promise<NotificationIt
   }));
 }
 
+export async function markNotificationRead(notificationId: string): Promise<void> {
+  const supabase = requireSupabase();
+  const authUser = await requireAuthenticatedUser();
+  const rpcRes = await supabase.rpc('mark_notifications_read_tx', {
+    p_notification_ids: [notificationId],
+  });
+  if (rpcRes.error) {
+    await supabase
+      .from('notifications')
+      .update({ is_read: true })
+      .eq('id', notificationId)
+      .eq('user_id', authUser.id);
+  }
+}
+
 export async function markAllNotificationsRead(userId: string): Promise<void> {
   const supabase = requireSupabase();
-  const { error } = await supabase
-    .from('notifications')
-    .update({ is_read: true })
-    .eq('user_id', userId)
-    .eq('is_read', false);
-  if (error) throw new Error(error.message || 'Erro ao atualizar notificações.');
+  const rpcRes = await supabase.rpc('mark_notifications_read_tx', {
+    p_notification_ids: null,
+  });
+  if (rpcRes.error) {
+    const { error } = await supabase
+      .from('notifications')
+      .update({ is_read: true })
+      .eq('user_id', userId)
+      .eq('is_read', false);
+    if (error) throw new Error(error.message || 'Erro ao atualizar notificações.');
+  }
 }
