@@ -132,10 +132,45 @@ BEGIN
   PERFORM pg_temp.act_as('authenticated', v_bruno);
   v_req_id := public.accept_invitation_recipient(v_tok_main_hash, 'accept');
 
+  -- Tentativa repetida de aceitar o mesmo convite não cria duplicados
+  v_blocked_caught := FALSE;
+  BEGIN
+    PERFORM public.accept_invitation_recipient(v_tok_main_hash, 'accept');
+  EXCEPTION WHEN raise_exception THEN
+    v_blocked_caught := TRUE;
+  END;
+  IF NOT v_blocked_caught THEN
+    RAISE EXCEPTION 'Cenário 3 falhou: aceitação repetida não foi bloqueada.';
+  END IF;
+
   SELECT count(*) INTO v_count FROM public.contacts WHERE user_id = v_bruno AND contact_user_id = v_alice;
   IF v_count <> 0 THEN
     RAISE EXCEPTION 'Cenário 3 falhou: contacto criado antes da aprovação mútua final.';
   END IF;
+
+  -- Iniciador (Alice) recebe o pedido via get_my_contact_requests e notificação contact_request
+  PERFORM pg_temp.act_as('authenticated', v_alice);
+  SELECT count(*) INTO v_count
+  FROM public.get_my_contact_requests() r
+  WHERE r.id = v_req_id
+    AND r.initiator_id = v_alice
+    AND r.recipient_id = v_bruno
+    AND r.state = 'pending_initiator'
+    AND r.peer_id = v_bruno
+    AND COALESCE(btrim(r.peer_full_name), '') <> '';
+  IF v_count <> 1 THEN
+    RAISE EXCEPTION 'Cenário 3 falhou: iniciador não recebeu o pedido pendente via get_my_contact_requests.';
+  END IF;
+
+  SELECT count(*) INTO v_count
+  FROM public.notifications n
+  WHERE n.user_id = v_alice
+    AND n.kind = 'contact_request'
+    AND n.reference_id = v_req_id;
+  IF v_count <> 1 THEN
+    RAISE EXCEPTION 'Cenário 3 falhou: iniciador não recebeu notificação contact_request.';
+  END IF;
+
   RESET ROLE;
   SELECT uses_count INTO v_uses FROM public.invitations WHERE id = v_inv_main_id;
   IF v_uses <> 1 THEN

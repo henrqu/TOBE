@@ -79,6 +79,11 @@ export const InviteAcceptPage: React.FC = () => {
     }
   };
 
+  const inviterDisplayName =
+    preview?.inviter.fullName?.trim() ||
+    (preview?.inviter.username?.trim() ? `@${preview.inviter.username.trim()}` : '') ||
+    'O remetente';
+
   return (
     <div className="min-h-dvh flex items-center justify-center bg-[#F4F7F7] dark:bg-[#101C1E] p-6">
       <div className="w-full max-w-md rounded-xl bg-white dark:bg-[#192A2C] border border-black/10 dark:border-white/10 p-8 space-y-6">
@@ -115,10 +120,12 @@ export const InviteAcceptPage: React.FC = () => {
         {preview && !statusMsg && (
           <>
             <div className="flex items-center gap-4">
-              <Avatar name={preview.inviter.fullName} src={preview.inviter.avatarUrl} size="lg" />
+              <Avatar name={inviterDisplayName} src={preview.inviter.avatarUrl} size="lg" />
               <div>
-                <h1 className="font-display text-lg font-bold">{preview.inviter.fullName}</h1>
-                <p className="text-xs text-[#748486]">@{preview.inviter.username}</p>
+                <h1 className="font-display text-lg font-bold">{inviterDisplayName}</h1>
+                {preview.inviter.username && (
+                  <p className="text-xs text-[#748486]">@{preview.inviter.username}</p>
+                )}
                 {preview.label && <p className="text-xs text-[#087E8B] dark:text-[#42B8B0] mt-1">{preview.label}</p>}
               </div>
             </div>
@@ -126,7 +133,7 @@ export const InviteAcceptPage: React.FC = () => {
             <div className="flex items-start gap-2.5 p-3.5 rounded-lg bg-[#F4F7F7] dark:bg-[#101C1E] text-xs text-[#748486]">
               <ShieldCheck className="w-4 h-4 text-[#087E8B] dark:text-[#42B8B0] shrink-0 mt-0.5" />
               <span>
-                Depois de aceitar, {preview.inviter.fullName} receberá um pedido de confirmação final antes de a conversa ficar ativa.
+                Depois de aceitar, {inviterDisplayName} receberá um pedido de confirmação final antes de a conversa ficar ativa.
               </span>
             </div>
 

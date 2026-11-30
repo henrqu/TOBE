@@ -22,6 +22,8 @@ export const HomePage: React.FC<HomePageProps> = ({ onlineUserIds }) => {
   const queryClient = useQueryClient();
   const [fingerprint, setFingerprint] = useState<string | null>(null);
   const [verifyMsg, setVerifyMsg] = useState<string | null>(null);
+  const [respondingRequestId, setRespondingRequestId] = useState<string | null>(null);
+  const [requestError, setRequestError] = useState<string | null>(null);
 
   const { data: contacts = [] } = useQuery({
     queryKey: ['contacts'],
@@ -62,11 +64,21 @@ export const HomePage: React.FC<HomePageProps> = ({ onlineUserIds }) => {
   };
 
   const handleRespondRequest = async (id: string, approve: boolean) => {
-    await confirmInvitationInitiator(id, approve);
-    queryClient.invalidateQueries({ queryKey: ['contact-requests'] });
-    queryClient.invalidateQueries({ queryKey: ['contacts'] });
-    queryClient.invalidateQueries({ queryKey: ['conversations'] });
-    queryClient.invalidateQueries({ queryKey: ['notifications'] });
+    if (respondingRequestId) return;
+    setRequestError(null);
+    setRespondingRequestId(id);
+    try {
+      await confirmInvitationInitiator(id, approve);
+      queryClient.invalidateQueries({ queryKey: ['contact-requests'] });
+      queryClient.invalidateQueries({ queryKey: ['invitations'] });
+      queryClient.invalidateQueries({ queryKey: ['contacts'] });
+      queryClient.invalidateQueries({ queryKey: ['conversations'] });
+      queryClient.invalidateQueries({ queryKey: ['notifications'] });
+    } catch (err: unknown) {
+      setRequestError((err as Error).message || 'Não foi possível confirmar o pedido.');
+    } finally {
+      setRespondingRequestId(null);
+    }
   };
 
   return (
@@ -146,6 +158,9 @@ export const HomePage: React.FC<HomePageProps> = ({ onlineUserIds }) => {
       {pendingConfirmations.length > 0 && (
         <section className="space-y-3">
           <h2 className="font-display text-base font-semibold">Aguardam a sua confirmação final</h2>
+          {requestError && (
+            <p className="text-xs font-medium text-red-600 dark:text-red-400">{requestError}</p>
+          )}
           <div className="divide-y divide-black/6 dark:divide-white/8 rounded-xl border border-black/8 dark:border-white/8 bg-white dark:bg-[#192A2C]">
             {pendingConfirmations.map((req) => (
               <div key={req.id} className="p-4 flex items-center justify-between gap-4">
@@ -159,15 +174,17 @@ export const HomePage: React.FC<HomePageProps> = ({ onlineUserIds }) => {
                 <div className="flex items-center gap-2 shrink-0">
                   <button
                     type="button"
+                    disabled={respondingRequestId === req.id}
                     onClick={() => handleRespondRequest(req.id, true)}
-                    className="px-3.5 py-2 rounded-lg bg-[#087E8B] text-white text-xs font-medium hover:bg-[#066974]"
+                    className="px-3.5 py-2 rounded-lg bg-[#087E8B] text-white text-xs font-medium hover:bg-[#066974] disabled:opacity-60"
                   >
-                    Confirmar
+                    {respondingRequestId === req.id ? 'A confirmar...' : 'Confirmar'}
                   </button>
                   <button
                     type="button"
+                    disabled={respondingRequestId === req.id}
                     onClick={() => handleRespondRequest(req.id, false)}
-                    className="px-3.5 py-2 rounded-lg border border-black/10 dark:border-white/10 text-xs font-medium hover:bg-black/5 dark:hover:bg-white/5"
+                    className="px-3.5 py-2 rounded-lg border border-black/10 dark:border-white/10 text-xs font-medium hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-60"
                   >
                     Recusar
                   </button>

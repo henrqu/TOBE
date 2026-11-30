@@ -16,6 +16,7 @@ import {
   hashInviteToken,
   inviteToGroup,
   leaveGroup,
+  normalizeInvitePreviewRow,
   normalizeUsername,
   parseStorageRef,
   recordStatusView,
@@ -265,4 +266,65 @@ test('Invite validation previews via get_invitation_preview without accepting or
   assert.match(inviteAcceptPage, /onClick=\{\(\)\s*=>\s*respond\('accept'\)\}/);
   assert.match(inviteAcceptPage, /onClick=\{\(\)\s*=>\s*respond\('reject'\)\}/);
 });
+
+test('normalizeInvitePreviewRow resolves inviter display name safely without ever returning undefined', () => {
+  const standard = normalizeInvitePreviewRow([
+    {
+      invitation_id: 'inv-1',
+      label: 'Familia',
+      expires_at: '2027-01-01T00:00:00Z',
+      inviter_full_name: 'Maria Silva',
+      inviter_username: 'mariasilva',
+      inviter_avatar_url: null,
+    },
+  ]);
+  assert.equal(standard.inviter.fullName, 'Maria Silva');
+  assert.equal(standard.inviter.username, 'mariasilva');
+
+  // Legacy/alternate RPC payload missing inviter_full_name -> falls back cleanly
+  const usernameFallback = normalizeInvitePreviewRow({
+    invitation_id: 'inv-2',
+    expires_at: '2027-01-01T00:00:00Z',
+    inviter_username: 'joao_tobe',
+  });
+  assert.equal(usernameFallback.inviter.fullName, 'joao_tobe');
+  assert.equal(usernameFallback.inviter.username, 'joao_tobe');
+
+  const emailFallback = normalizeInvitePreviewRow({
+    id: 'inv-3',
+    expires_at: '2027-01-01T00:00:00Z',
+    inviter_email: 'ana@example.com',
+  });
+  assert.equal(emailFallback.inviter.fullName, 'ana@example.com');
+  assert.equal(emailFallback.inviter.username, 'ana');
+
+  const genericFallback = normalizeInvitePreviewRow({
+    invitation_id: 'inv-4',
+    expires_at: '2027-01-01T00:00:00Z',
+  });
+  assert.equal(genericFallback.inviter.fullName, 'O remetente');
+  assert.equal(genericFallback.inviter.username, 'utilizador');
+});
+
+test('Stage 2 mutual approval flow wires getInviterDisplayName, initiator confirmations, and realtime invalidation', () => {
+  const invitesPage = fs.readFileSync(path.resolve(process.cwd(), 'src/pages/InvitesPage.tsx'), 'utf8');
+  const homePage = fs.readFileSync(path.resolve(process.cwd(), 'src/pages/HomePage.tsx'), 'utf8');
+  const contactsPage = fs.readFileSync(path.resolve(process.cwd(), 'src/pages/ContactsPage.tsx'), 'utf8');
+  const realtimeSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/hooks/useRealtime.ts'), 'utf8');
+
+  assert.match(invitesPage, /getInviterDisplayName/);
+  assert.equal(invitesPage.includes('validatedInvite.preview.inviter.fullName} recebeu'), false);
+  assert.match(invitesPage, /confirmInvitationInitiator/);
+  assert.match(homePage, /confirmInvitationInitiator/);
+  assert.match(contactsPage, /confirmInvitationInitiator/);
+  assert.match(contactsPage, /fetchMyContactRequests/);
+
+  // Realtime notifications listener must also refresh contact-requests and contacts
+  const notifStart = realtimeSrc.indexOf("table: 'notifications'");
+  assert.ok(notifStart >= 0);
+  const notifSlice = realtimeSrc.slice(notifStart, notifStart + 450);
+  assert.match(notifSlice, /queryKey:\s*\['contact-requests'\]/);
+  assert.match(notifSlice, /queryKey:\s*\['contacts'\]/);
+});
+
 

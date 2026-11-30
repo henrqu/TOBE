@@ -598,6 +598,65 @@ export interface InvitePreviewResult {
   };
 }
 
+function readTrimmedString(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+export function normalizeInvitePreviewRow(raw: unknown): InvitePreviewResult {
+  const row = (Array.isArray(raw) ? raw[0] : raw) as Record<string, unknown> | null | undefined;
+  if (!row || typeof row !== 'object') {
+    throw new Error('Convite não encontrado.');
+  }
+
+  const nestedInviter =
+    row.inviter && typeof row.inviter === 'object'
+      ? (row.inviter as Record<string, unknown>)
+      : null;
+
+  const rawFullName =
+    readTrimmedString(row.inviter_full_name) ||
+    readTrimmedString(row.inviter_name) ||
+    readTrimmedString(row.full_name) ||
+    readTrimmedString(row.creator_full_name) ||
+    readTrimmedString(row.creator_name) ||
+    readTrimmedString(nestedInviter?.fullName) ||
+    readTrimmedString(nestedInviter?.full_name);
+
+  const rawUsername =
+    readTrimmedString(row.inviter_username) ||
+    readTrimmedString(row.username) ||
+    readTrimmedString(row.creator_username) ||
+    readTrimmedString(nestedInviter?.username);
+
+  const rawEmail =
+    readTrimmedString(row.inviter_email) ||
+    readTrimmedString(row.email) ||
+    readTrimmedString(row.creator_email) ||
+    readTrimmedString(nestedInviter?.email);
+
+  const rawAvatar =
+    readTrimmedString(row.inviter_avatar_url) ||
+    readTrimmedString(row.avatar_url) ||
+    readTrimmedString(row.creator_avatar_url) ||
+    readTrimmedString(nestedInviter?.avatarUrl) ||
+    readTrimmedString(nestedInviter?.avatar_url) ||
+    null;
+
+  const fullName = rawFullName || rawUsername || rawEmail || 'O remetente';
+  const username = rawUsername || (rawEmail ? rawEmail.split('@')[0] : 'utilizador');
+
+  return {
+    invitationId: readTrimmedString(row.invitation_id ?? row.id),
+    label: readTrimmedString(row.label),
+    expiresAt: readTrimmedString(row.expires_at ?? row.expiresAt) || new Date().toISOString(),
+    inviter: {
+      fullName,
+      username,
+      avatarUrl: rawAvatar,
+    },
+  };
+}
+
 export async function getInvitationPreview(rawToken: string): Promise<InvitePreviewResult> {
   const supabase = requireSupabase();
   const tokenHash = await hashInviteToken(rawToken);
@@ -606,19 +665,7 @@ export async function getInvitationPreview(rawToken: string): Promise<InvitePrev
   });
 
   if (error) throw new Error(error.message || 'Convite inválido ou expirado.');
-  const row = Array.isArray(data) ? data[0] : data;
-  if (!row) throw new Error('Convite não encontrado.');
-
-  return {
-    invitationId: row.invitation_id,
-    label: row.label || '',
-    expiresAt: row.expires_at,
-    inviter: {
-      fullName: row.inviter_full_name,
-      username: row.inviter_username,
-      avatarUrl: row.inviter_avatar_url ?? null,
-    },
-  };
+  return normalizeInvitePreviewRow(data);
 }
 
 export async function acceptInvitationRecipient(
@@ -652,37 +699,109 @@ export async function confirmInvitationInitiator(
   return (data as 'accepted' | 'rejected') || (approve ? 'accepted' : 'rejected');
 }
 
+function isMissingRpcError(error: { code?: string; message?: string } | null | undefined): boolean {
+  if (!error) return false;
+  if (error.code === 'PGRST202' || error.code === '42883') return true;
+  const msg = (error.message || '').toLowerCase();
+  return msg.includes('could not find the function') || msg.includes('does not exist');
+}
+
 export async function fetchMyContactRequests(userId: string): Promise<ContactRequest[]> {
   const supabase = requireSupabase();
   const { data, error } = await supabase.rpc('get_my_contact_requests');
-  if (error) throw new Error(error.message || 'Erro ao carregar pedidos de contacto.');
 
-  return ((data || []) as Array<{
-    id: string;
-    initiator_id: string;
-    recipient_id: string;
-    state: ContactRequest['state'];
-    created_at: string;
-    updated_at: string;
-    peer_id: string;
-    peer_full_name: string;
-    peer_username: string;
-    peer_avatar_url: string | null;
-  }>).map((r) => ({
-    id: r.id,
-    initiatorId: r.initiator_id,
-    recipientId: r.recipient_id,
-    state: r.state,
-    direction: r.initiator_id === userId ? 'outgoing' : 'incoming',
-    createdAt: r.created_at,
-    updatedAt: r.updated_at,
-    peer: {
-      id: r.peer_id,
-      fullName: r.peer_full_name,
-      username: r.peer_username,
-      avatarUrl: r.peer_avatar_url,
-    },
-  }));
+  if (!error) {
+    return ((data || []) as Array<{
+      id: string;
+      initiator_id: string;
+      recipient_id: string;
+      state: ContactRequest['state'];
+      created_at: string;
+      updated_at: string;
+      peer_id: string;
+      peer_full_name: string | null;
+      peer_username: string | null;
+      peer_avatar_url: string | null;
+    }>).map((r) => {
+      const safeUsername = readTrimmedString(r.peer_username) || 'utilizador';
+      const safeFullName = readTrimmedString(r.peer_full_name) || safeUsername || 'Utilizador';
+      return {
+        id: r.id,
+        initiatorId: r.initiator_id,
+        recipientId: r.recipient_id,
+        state: r.state,
+        direction: r.initiator_id === userId ? 'outgoing' : 'incoming',
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+        peer: {
+          id: r.peer_id,
+          fullName: safeFullName,
+          username: safeUsername,
+          avatarUrl: r.peer_avatar_url ?? null,
+        },
+      };
+    });
+  }
+
+  if (!isMissingRpcError(error)) {
+    throw new Error(error.message || 'Erro ao carregar pedidos de contacto.');
+  }
+
+  // Fallback quando get_my_contact_requests ainda não está na schema cache
+  const { data: reqRows, error: reqError } = await supabase
+    .from('contact_requests')
+    .select('id, initiator_id, recipient_id, state, created_at, updated_at')
+    .or(`initiator_id.eq.${userId},recipient_id.eq.${userId}`)
+    .order('updated_at', { ascending: false })
+    .limit(100);
+
+  if (reqError) {
+    throw new Error(reqError.message || 'Erro ao carregar pedidos de contacto.');
+  }
+  if (!reqRows || reqRows.length === 0) return [];
+
+  const peerIds = Array.from(
+    new Set(
+      reqRows.map((r) => (r.initiator_id === userId ? r.recipient_id : r.initiator_id)),
+    ),
+  );
+
+  const profileMap = new Map<
+    string,
+    { id: string; full_name?: string | null; username?: string | null; avatar_url?: string | null }
+  >();
+
+  if (peerIds.length > 0) {
+    const { data: profRows } = await supabase
+      .from('profiles')
+      .select('id, full_name, username, avatar_url')
+      .in('id', peerIds);
+    for (const p of profRows || []) {
+      profileMap.set(p.id, p);
+    }
+  }
+
+  return reqRows.map((r) => {
+    const peerId = r.initiator_id === userId ? r.recipient_id : r.initiator_id;
+    const p = profileMap.get(peerId);
+    const safeUsername = readTrimmedString(p?.username) || 'utilizador';
+    const safeFullName = readTrimmedString(p?.full_name) || safeUsername || 'Utilizador';
+    return {
+      id: r.id,
+      initiatorId: r.initiator_id,
+      recipientId: r.recipient_id,
+      state: r.state as ContactRequest['state'],
+      direction: r.initiator_id === userId ? 'outgoing' : 'incoming',
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+      peer: {
+        id: peerId,
+        fullName: safeFullName,
+        username: safeUsername,
+        avatarUrl: p?.avatar_url ?? null,
+      },
+    };
+  });
 }
 
 function isRecentlySeen(lastSeenAt: string | null | undefined): boolean {

@@ -43,6 +43,14 @@ function formatInviteErrorMessage(err: unknown, fallback: string): string {
   return raw;
 }
 
+function getInviterDisplayName(inviter: InvitePreviewResult['inviter']): string {
+  const fullName = inviter.fullName?.trim();
+  if (fullName) return fullName;
+  const username = inviter.username?.trim();
+  if (username) return `@${username}`;
+  return 'O remetente';
+}
+
 export const InvitesPage: React.FC = () => {
   const { user } = useAuth();
   const queryClient = useQueryClient();
@@ -61,6 +69,7 @@ export const InvitesPage: React.FC = () => {
   } | null>(null);
   const [manualInviteError, setManualInviteError] = useState<string | null>(null);
   const [manualInviteStatus, setManualInviteStatus] = useState<string | null>(null);
+  const [respondingRequestId, setRespondingRequestId] = useState<string | null>(null);
 
   const { data: invites = [] } = useQuery({
     queryKey: ['invitations'],
@@ -68,7 +77,7 @@ export const InvitesPage: React.FC = () => {
     enabled: Boolean(user),
   });
 
-  const { data: requests = [] } = useQuery({
+  const { data: requests = [], error: requestsError } = useQuery({
     queryKey: ['contact-requests'],
     queryFn: () => fetchMyContactRequests(user!.id),
     enabled: Boolean(user),
@@ -105,15 +114,20 @@ export const InvitesPage: React.FC = () => {
   };
 
   const respondRequest = async (id: string, approve: boolean) => {
+    if (respondingRequestId) return;
     setError(null);
+    setRespondingRequestId(id);
     try {
       await confirmInvitationInitiator(id, approve);
       queryClient.invalidateQueries({ queryKey: ['contact-requests'] });
+      queryClient.invalidateQueries({ queryKey: ['invitations'] });
       queryClient.invalidateQueries({ queryKey: ['contacts'] });
       queryClient.invalidateQueries({ queryKey: ['conversations'] });
       queryClient.invalidateQueries({ queryKey: ['notifications'] });
     } catch (err: unknown) {
       setError((err as Error).message || 'Não foi possível confirmar o pedido.');
+    } finally {
+      setRespondingRequestId(null);
     }
   };
 
@@ -143,6 +157,7 @@ export const InvitesPage: React.FC = () => {
 
   const respondManualInvite = async (decision: 'accept' | 'reject') => {
     if (!validatedInvite || respondingInvite) return;
+    const inviterDisplayName = getInviterDisplayName(validatedInvite.preview.inviter);
     setManualInviteError(null);
     setRespondingInvite(decision);
     try {
@@ -152,7 +167,7 @@ export const InvitesPage: React.FC = () => {
       setValidatedInvite(null);
       if (res.state === 'pending_initiator') {
         setManualInviteStatus(
-          `Convite aceite. ${validatedInvite.preview.inviter.fullName} recebeu o pedido e aguarda confirmação final.`,
+          `Convite aceite. ${inviterDisplayName} recebeu o pedido e aguarda confirmação final.`,
         );
       } else {
         setManualInviteStatus('Convite rejeitado.');
@@ -293,13 +308,19 @@ export const InvitesPage: React.FC = () => {
               <div className="p-4 rounded-lg bg-white dark:bg-[#101C1E] border border-[#087E8B]/25 space-y-3">
                 <div className="flex items-center gap-3 min-w-0">
                   <Avatar
-                    name={validatedInvite.preview.inviter.fullName}
+                    name={getInviterDisplayName(validatedInvite.preview.inviter)}
                     src={validatedInvite.preview.inviter.avatarUrl}
                     size="md"
                   />
                   <div className="min-w-0">
-                    <p className="text-sm font-semibold truncate">{validatedInvite.preview.inviter.fullName}</p>
-                    <p className="text-xs text-[#748486] truncate">@{validatedInvite.preview.inviter.username}</p>
+                    <p className="text-sm font-semibold truncate">
+                      {getInviterDisplayName(validatedInvite.preview.inviter)}
+                    </p>
+                    {validatedInvite.preview.inviter.username && (
+                      <p className="text-xs text-[#748486] truncate">
+                        @{validatedInvite.preview.inviter.username}
+                      </p>
+                    )}
                     {validatedInvite.preview.label && (
                       <p className="text-xs text-[#087E8B] dark:text-[#42B8B0] truncate mt-0.5">
                         {validatedInvite.preview.label}
@@ -355,7 +376,11 @@ export const InvitesPage: React.FC = () => {
       {/* Mutual Approval Requests */}
       <section className="space-y-3">
         <h2 className="font-display text-base font-semibold">Pedidos de ligação</h2>
-        {requests.length === 0 ? (
+        {requestsError ? (
+          <p className="text-xs font-medium text-red-600 dark:text-red-400 p-4 rounded-xl border border-red-500/20">
+            {(requestsError as Error).message || 'Não foi possível carregar os pedidos de ligação.'}
+          </p>
+        ) : requests.length === 0 ? (
           <p className="text-xs text-[#748486] p-4 rounded-xl border border-black/8 dark:border-white/8">
             Sem pedidos de ligação pendentes ou recentes.
           </p>
@@ -377,15 +402,18 @@ export const InvitesPage: React.FC = () => {
                   <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
+                      disabled={respondingRequestId === req.id}
                       onClick={() => respondRequest(req.id, true)}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#087E8B] text-white text-xs font-medium hover:bg-[#066974]"
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#087E8B] text-white text-xs font-medium hover:bg-[#066974] disabled:opacity-60"
                     >
-                      <Check className="w-3.5 h-3.5" /> Confirmar ligação
+                      <Check className="w-3.5 h-3.5" />
+                      {respondingRequestId === req.id ? 'A confirmar...' : 'Confirmar ligação'}
                     </button>
                     <button
                       type="button"
+                      disabled={respondingRequestId === req.id}
                       onClick={() => respondRequest(req.id, false)}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-black/10 dark:border-white/10 text-xs font-medium"
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-black/10 dark:border-white/10 text-xs font-medium disabled:opacity-60"
                     >
                       <X className="w-3.5 h-3.5" /> Recusar
                     </button>

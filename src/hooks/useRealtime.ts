@@ -77,6 +77,7 @@ export function useRealtime() {
           queryClient.invalidateQueries({ queryKey: ['invitations'] });
           queryClient.invalidateQueries({ queryKey: ['contacts'] });
           queryClient.invalidateQueries({ queryKey: ['conversations'] });
+          queryClient.invalidateQueries({ queryKey: ['notifications'] });
         },
       )
       .on(
@@ -147,6 +148,10 @@ export function useRealtime() {
         { event: '*', schema: 'public', table: 'notifications', filter: `user_id=eq.${userId}` },
         () => {
           queryClient.invalidateQueries({ queryKey: ['notifications'] });
+          queryClient.invalidateQueries({ queryKey: ['contact-requests'] });
+          queryClient.invalidateQueries({ queryKey: ['invitations'] });
+          queryClient.invalidateQueries({ queryKey: ['contacts'] });
+          queryClient.invalidateQueries({ queryKey: ['conversations'] });
         },
       )
       .on(

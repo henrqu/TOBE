@@ -2187,6 +2187,7 @@ DECLARE
   v_req_id UUID;
   v_next_state TEXT;
   v_existing_state TEXT;
+  v_recipient_name TEXT;
 BEGIN
   IF v_uid IS NULL THEN
     RAISE EXCEPTION 'Autenticação obrigatória.';
@@ -2294,12 +2295,17 @@ BEGIN
       RAISE EXCEPTION 'Convite já utilizado.';
     END IF;
 
+    SELECT COALESCE(NULLIF(pg_catalog.btrim(p.full_name), ''), p.username, 'O destinatário')
+    INTO v_recipient_name
+    FROM public.profiles AS p
+    WHERE p.id = v_uid;
+
     INSERT INTO public.notifications (user_id, kind, title, body, reference_id)
     VALUES (
       v_inviter_id,
       'contact_request',
       'Confirmação de convite pendente',
-      'O destinatário aceitou o seu convite e aguarda a sua aprovação final.',
+      COALESCE(v_recipient_name, 'O destinatário') || ' aceitou o seu convite e aguarda a sua aprovação final.',
       v_req_id
     );
   END IF;
@@ -2557,8 +2563,8 @@ BEGIN
     cr.created_at,
     cr.updated_at,
     p.id AS peer_id,
-    p.full_name AS peer_full_name,
-    p.username AS peer_username,
+    COALESCE(NULLIF(pg_catalog.btrim(p.full_name), ''), p.username, 'Utilizador')::TEXT AS peer_full_name,
+    COALESCE(p.username, 'utilizador')::TEXT AS peer_username,
     p.avatar_url AS peer_avatar_url
   FROM public.contact_requests cr
   JOIN public.profiles p
